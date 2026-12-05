@@ -18,6 +18,10 @@ Covers the ways a document or a file used to be lost:
   * F8 > Disassemble replaced an unsaved document without asking, and a
     disassembly kept the name of the file it was made from.
 
+And behaviour around them: the cursor staying put across a save, what the
+filename prompt accepts, and the disk utility's free-block count and SEQ
+files.
+
 Usage:
     bash make_petproject.sh      # produces build/*.prg
     python3 tests/test_editor.py
@@ -38,10 +42,10 @@ SETLFS, SETNAM, OPEN, CLOSE = 0xFFBA, 0xFFBD, 0xFFC0, 0xFFC3
 CHKIN, CHKOUT, CLRCHN = 0xFFC6, 0xFFC9, 0xFFCC
 CHRIN, CHROUT, READST, GETIN, LOAD = 0xFFCF, 0xFFD2, 0xFFB7, 0xFFE4, 0xFFD5
 
-KEY_STOP, KEY_RETURN, KEY_DOWN = 0x03, 0x0D, 0x11
-KEY_F3, KEY_F5, KEY_F8 = 0x86, 0x87, 0x8C
+KEY_STOP, KEY_RETURN, KEY_DOWN, KEY_UP = 0x03, 0x0D, 0x11, 0x91
+KEY_F1, KEY_F3, KEY_F5, KEY_F8 = 0x85, 0x86, 0x87, 0x8C
 
-MODULES = ("MODTOK", "MODDET", "MODDIS")
+MODULES = ("MODTOK", "MODDET", "MODDIS", "MODDSK")
 
 
 def symbols():
@@ -98,10 +102,12 @@ class Editor:
         elif sa == 1:
             ch["name"] = name.split(b":", 1)[1] if name.startswith(b"@") else name
             ch["data"] = bytearray()
-        elif name.decode("latin1") in self.files:
-            ch["data"] = self.files[name.decode("latin1")]
         else:
-            ch["missing"] = True
+            base = name.decode("latin1").partition(",")[0]  # drop ",type,mode"
+            if base in self.files:
+                ch["data"] = self.files[base]
+            else:
+                ch["missing"] = True
         self.chan[lfn] = ch
         self.st = 0
 
@@ -352,6 +358,96 @@ def test_disassemble_asks_first():
     )
 
 
+def cursor(ed):
+    """(offset of the cursor in the text, screen row it is drawn on)"""
+    return ed.w16(SYM["GAP_START"]) - WB, ed.flag("CURSOR_ROW")
+
+
+def test_save_keeps_cursor():
+    text = b"".join(b"; LINE %d\r LDA #%d\r" % (i, i) for i in range(40))
+    ed = Editor()
+    ed.set_text(text, basic=False, name=b"SRC")
+    ed.keys([KEY_UP] * 7)
+    before = cursor(ed)
+    assert 0 < before[0] < len(text)
+    ed.keys([KEY_F5, KEY_RETURN])
+    check(
+        ed.files.get("SRC") == text and cursor(ed) == before,
+        "saving a text file leaves the cursor where it was",
+    )
+    ed.keys([ord("X")])
+    check(
+        ed.text() == text[: before[0]] + b"X" + text[before[0] :],
+        "and the next key types there, not at the end of the file",
+    )
+    ed.keys([0x14, KEY_F5, KEY_STOP])  # DEL the X; F5, then cancel the prompt
+    check(
+        cursor(ed) == before and ed.text() == text, "a cancelled save doesn't move it"
+    )
+    prog = b"".join(b'%d PRINT"LINE";I:GOSUB 500\r' % i for i in range(10, 600, 10))
+    ed = Editor()
+    ed.set_text(prog, basic=True, name=b"PROG")
+    ed.keys([KEY_UP] * 30)
+    before = cursor(ed)
+    ed.keys([KEY_F5, KEY_RETURN])
+    check(
+        ed.text() == prog and cursor(ed) == before and "PROG" in ed.files,
+        "a BASIC save (tokenize, write, detokenize) keeps it too",
+    )
+
+
+def test_filename_prompt():
+    text = b"; SOURCE\r"
+    ed = Editor()
+    ed.set_text(text, basic=False)  # unnamed
+    ed.keys([KEY_F5, ord("N"), KEY_RETURN, KEY_RETURN])  # "BASIC?" N, then no name
+    check(not set(ed.files) - set(MODULES), "RETURN on an empty name saves nothing")
+    ed.keys([KEY_F1, 0x1C, ord("A"), 0x90, ord("B"), KEY_RETURN])  # F1 and colour codes
+    check(
+        ed.files.get("AB") == text and ed.fname() == b"AB",
+        "control codes are not accepted into a filename",
+    )
+
+
+def directory(entries, free):
+    """A "$" listing as the drive sends it: (name, type, blocks) entries."""
+    out = bytearray(b"\x01\x04\x01\x01\x00\x00\x12" + b'"TEST DISK       " 01 2A\x00')
+    for name, ftype, blocks in entries:
+        pad = b" " * (4 - len(str(blocks)))
+        line = pad + b'"' + name + b'"' + b" " * (17 - len(name)) + ftype + b" "
+        out += b"\x01\x01" + bytes([blocks & 0xFF, blocks >> 8]) + line + b"\x00"
+    out += b"\x01\x01" + bytes([free & 0xFF, free >> 8]) + b"BLOCKS FREE.\x00\x00\x00"
+    return bytes(out)
+
+
+def test_disk_utility():
+    pick = [KEY_F8, KEY_DOWN, KEY_DOWN, KEY_DOWN, KEY_RETURN]  # F8 > Disk Utility
+    # a SEQ text file that opens with a control code (switch to lower case)
+    notes = b"\x0eA SEQ FILE\rWITH TWO LINES\r"
+    listing = directory([(b"NOTES", b"SEQ", 1), (b"GAME", b"PRG", 40)], 3160)
+    ed = Editor({"$": listing, "NOTES": notes})
+    ed.keys(pick)
+    row = screen_text(ed.mem[0x428:0x450])
+    check(
+        "FREE:" in row and row.split("FREE:")[1].split()[0] == "3160",
+        "the disk utility shows the free-block count from the listing itself",
+    )
+    ed.keys([KEY_RETURN])  # open the first entry
+    check(
+        ed.text() == notes and ed.fname() == b"NOTES" and ed.loads == ["MODDSK"],
+        "RETURN on a SEQ entry loads it as text, the way F6 does",
+    )
+    # more entries than one page holds: the count is still read
+    many = [(b"FILE%02d" % i, b"PRG", i) for i in range(40)]
+    ed = Editor({"$": directory(many, 123)})
+    ed.keys(pick)
+    row = screen_text(ed.mem[0x428:0x450])
+    check(
+        row.split("FREE:")[1].split()[0] == "123",
+        "also when the directory runs past one page",
+    )
+
+
 def main():
     for name in ("editor",) + tuple(m.lower() for m in MODULES):
         if not (BUILD / f"{name}.prg").exists():
@@ -361,6 +457,9 @@ def main():
     test_large_basic_save()
     test_basic_load_without_moddet()
     test_disassemble_asks_first()
+    test_save_keeps_cursor()
+    test_filename_prompt()
+    test_disk_utility()
     print("\nall editor tests passed")
 
 

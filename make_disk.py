@@ -409,7 +409,7 @@ def main():
     # ── Editor first so LOAD"*",8,1 boots straight into the IDE ──────────────
     if args.build_dir:
         editor_prg = "editor_m65.prg" if args.mega65 else "editor.prg"
-        add(editor_prg, os.path.join(args.build_dir, "editor.prg"), "PETPROJECT")
+        add(editor_prg, os.path.join(args.build_dir, editor_prg), "PETPROJECT")
 
     # ── Modules ───────────────────────────────────────────────────────────────
     if args.build_dir and not args.mega65:

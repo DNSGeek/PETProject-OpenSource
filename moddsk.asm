@@ -56,6 +56,7 @@ MOD_MAGIC_VAL    = $4D
 MOD_COMMAND      = $0213
 MOD_DRIVE        = $021C
 MOD_STATUS       = $021E
+MOD_DSK_TYPE     = $021F   ; out, with MOD_STATUS=$04: the chosen file's type byte
 
 ; ============================================================================
 ; Editor BSS symbols — hardcoded addresses.
@@ -411,11 +412,6 @@ dsk_read_directory:
     bcc @ok
     jmp @err_close
 @ok:
-    ; Read blocks-free by re-scanning the directory channel from current position.
-    ; After all entries, the channel is at/near EOF. Drain whatever remains
-    ; to find the BLOCKS FREE line number (it follows the last entry).
-    ; Use a tight drain loop looking for the null link pointer.
-    jsr dsk_read_blocks_free    ; sets DSK_FREE_LO/HI if found; ignores errors
     jsr CLRCHN
     lda #2
     jsr CLOSE
@@ -520,7 +516,8 @@ dsk_read_header:
 ; ============================================================================
 ; dsk_read_entries — read all file entries into DSK_CACHE.
 ; Called after dsk_read_header; stream positioned at first entry line.
-; Populates DSK_ENTRY_COUNT. DSK_FREE_LO/HI set to $FF (unknown).
+; Populates DSK_ENTRY_COUNT, and DSK_FREE_LO/HI from the listing's last line
+; ($FFFF = unknown, if the listing ended before it).
 ; If DSK_SKIP > 0, that many entries are consumed and discarded first
 ; (used by the paging system to reach entries beyond page 0).
 ; C=0 always (errors silently truncate the listing).
@@ -592,8 +589,7 @@ dsk_read_entries:
     jsr CHRIN
     cmp #$00
     bne @not_eof
-    ; link_lo=$00: this is the BLOCKS FREE line's null next-pointer.
-    ; Read blocks-free via dsk_read_blocks_free (which also uses raw CHRIN).
+    ; link_lo=$00: the end-of-listing marker after the BLOCKS FREE line.
     jmp @done
 @not_eof:
     ; Read link hi (non-zero link = more entries follow)
@@ -613,7 +609,7 @@ dsk_read_entries:
     jsr dsk_chrin_safe
     bcs @done
     cmp #$00
-    beq @entry_loop             ; blank line — try next
+    beq @no_quote
     cmp #$22
     bne @pre
 
@@ -621,7 +617,8 @@ dsk_read_entries:
     lda DSK_ENTRY_COUNT
     cmp #DSK_MAX_ENTRIES
     bcc @store
-    ; Truncated — drain and exit
+    ; Truncated — drop this entry, but keep reading: the listing's last
+    ; line carries the free-block count.
     lda #$FF
     sta DSK_TRUNCATED
 @drain:
@@ -629,9 +626,22 @@ dsk_read_entries:
     bcs @done
     cmp #$00
     bne @drain
+    jmp @entry_loop
 @done:
     clc
     rts
+
+@no_quote:
+    ; A line with no quoted name is the listing's last one, "nnn BLOCKS
+    ; FREE.": its "line number", just read into DSK_TMP/DSK_TMP2, is the
+    ; count — on any drive.  (This used to be read out of the drive's RAM
+    ; with M-R at $0700, where only a 1541 keeps its BAM: a 1571 showed
+    ; half its free blocks, a 1581 or an SD2IEC showed noise.)
+    lda DSK_TMP
+    sta DSK_FREE_LO
+    lda DSK_TMP2
+    sta DSK_FREE_HI
+    jmp @entry_loop
 
 @store:
     ; Point DSK_PTR at this cache slot
@@ -732,90 +742,6 @@ dsk_read_entries:
 
 @abort:
     clc
-    rts
-
-; ============================================================================
-; dsk_read_blocks_free — drain remaining bytes after last file entry to find
-; the BLOCKS FREE line number. Called after dsk_read_entries with channel
-; still open and positioned after the last entry's $00 terminator.
-; The next bytes should be: $00 (link_lo) $00 (link_hi) lo hi "BLOCKS FREE."$00
-; Uses raw CHRIN (no READST check) since EOF may already be set.
-; Sets DSK_FREE_LO/HI if found. Harmless if channel is already exhausted.
-; ============================================================================
-
-dsk_read_blocks_free:
-    ; Read free block count from 1541 internal RAM via M-R (memory-read) command.
-    ; The 1541 caches the BAM at $0700. Free-sector counts are at:
-    ;   $0704 + (track-1)*4  for tracks 1-35 (one byte per track, skip T18).
-    ; We read all 140 bytes (35 tracks * 4 bytes starting at $0704),
-    ; sum every 4th byte, skipping track 18 (directory track).
-    lda #15
-    ldx DSK_DRIVE
-    ldy #15
-    jsr SETLFS
-    lda #0
-    ldx #0
-    ldy #0
-    jsr SETNAM
-    jsr OPEN
-    bcc @cmd_ok
-    rts
-@cmd_ok:
-    ldx #15
-    jsr CHKOUT
-    bcc @send_ok
-    lda #15
-    jsr CLOSE
-    rts
-@send_ok:
-    lda #$4D                    ; 'M'
-    jsr CHROUT
-    lda #$2D                    ; '-'
-    jsr CHROUT
-    lda #$52                    ; 'R'
-    jsr CHROUT
-    lda #$04                    ; lo of $0704
-    jsr CHROUT
-    lda #$07                    ; hi of $0704
-    jsr CHROUT
-    lda #140                    ; 35 * 4
-    jsr CHROUT
-    jsr CLRCHN
-    ldx #15
-    jsr CHKIN
-    bcc @read_ok
-    lda #15
-    jsr CLOSE
-    rts
-@read_ok:
-    lda #0
-    sta DSK_FREE_LO
-    sta DSK_FREE_HI
-    ldy #0                      ; byte index 0..139
-@mr_loop:
-    jsr CHRIN
-    sta DSK_TMP                 ; save the byte read
-    ; Is this a free-count position? (Y mod 4 == 0) AND not track 18 (Y != 68)
-    tya
-    and #$03
-    bne @mr_next                ; not a count byte
-    tya
-    cmp #68                     ; (18-1)*4 = 68 = directory track offset
-    beq @mr_next                ; skip T18
-    ; Add DSK_TMP to DSK_FREE 16-bit
-    lda DSK_FREE_LO
-    clc
-    adc DSK_TMP
-    sta DSK_FREE_LO
-    bcc @mr_next
-    inc DSK_FREE_HI
-@mr_next:
-    iny
-    cpy #140
-    bne @mr_loop
-    jsr CLRCHN
-    lda #15
-    jsr CLOSE
     rts
 
 ; ============================================================================
@@ -1407,6 +1333,12 @@ dsk_do_open:
     ; Get pointer to selected entry
     lda DSK_SEL
     jsr dsk_entry_ptr           ; DSK_PTR → selected cache entry
+
+    ; Tell the editor what kind of file it is: it loads a SEQ file as
+    ; text, the way F6 does (modules.asm, MOD_DSK_TYPE).
+    ldy #16
+    lda (DSK_PTR),y             ; CBM type byte ($81 = SEQ)
+    sta MOD_DSK_TYPE
 
     ; Set up DSK_PTR2 → editor's FNAME_BUF (from extended param block)
     lda DSK_FNAME_BUF_LO

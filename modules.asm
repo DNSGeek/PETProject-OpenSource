@@ -73,6 +73,7 @@ MOD_STATUS       = $021E
 MOD_NEW_END_LO   = $021F
 MOD_NEW_END_HI   = $0220
 MOD_SFR_EDITED   = MOD_NEW_END_LO    ; MODSFR's $04 return: nonzero = buffer edited
+MOD_DSK_TYPE     = MOD_NEW_END_LO    ; MODDSK's $04 return: CBM type of the chosen file
 MOD_LOAD_LO      = $0221             ; load address for this module (lo)
 MOD_LOAD_HI      = $0222             ; load address for this module (hi)
 MOD_SAVED_SP     = $0227             ; SP saved across module call (avoids stack overflow)
@@ -633,6 +634,10 @@ run_selected_module:
 
     cmp #$04
     bne @check_err
+    ; MODDSK also reports the entry's file type.  Keep it with the pending
+    ; name: the unsaved-changes prompt below may run other modules.
+    lda MOD_DSK_TYPE
+    sta DSK_PEND_TYPE
     ; $04 — MODDSK set DSK_PEND_FNAME/LEN: ask editor to load the file. The
     ; load replaces the buffer, so ask about unsaved changes first, as F3
     ; does, then adopt the chosen name.
@@ -646,8 +651,15 @@ run_selected_module:
     bpl :-
     lda DSK_PEND_LEN
     sta FNAME_LEN
-    jsr do_load_file_from_fname
-    rts
+    ; A SEQ entry is text by definition: load it the way F6 does (same
+    ; open, no BASIC / machine-code detection on its first bytes).
+    ; Everything else loads as F3 does.
+    lda #0
+    ldx DSK_PEND_TYPE
+    cpx #$81
+    bne :+
+    lda #1
+:   jmp load_from_fname_a       ; tail call
 
 @check_err:
     ; $01 was already reported by run_module_by_index; only a module that
@@ -839,6 +851,14 @@ run_sel_loaded:
 .endif
     jsr mod_call_trampoline
 .ifdef TARGET_C128
+    ; Still in bank 0: copy MODASM's error block down to common RAM.  The
+    ; editor reads it (mpop_show_error) after the switch back to bank 1,
+    ; where the same address is the middle of the text buffer.
+    ldx #C128_ASM_ERR_LEN-1
+:   lda MOD_LO_BASE + $07,x
+    sta C128_ASM_ERR,x
+    dex
+    bpl :-
     sta C128_MMU_LOAD_A
     jsr c128_slow
 .endif
@@ -1002,10 +1022,19 @@ asm_err_prefix_txt:
 ; MODASM's error block sits at the start of its ASM_STATE block, which is
 ; MOD_LO_BASE (layout.inc): $C000 on the C64, $9000 on the C128.  Offsets
 ; must match ASM_ERR / ASM_ERR_LINE_* / ASM_ERR_MSG in modasm.asm.
+.ifdef TARGET_C128
+; ...which is bank 0, and the editor runs in bank 1: run_module_by_index
+; copies the block to C128_ASM_ERR (common RAM) before switching back.
+ASM_ERR         := C128_ASM_ERR + $00
+ASM_ERR_LINE_LO := C128_ASM_ERR + $01
+ASM_ERR_LINE_HI := C128_ASM_ERR + $02
+ASM_ERR_MSG     := C128_ASM_ERR + $03
+.else
 ASM_ERR         = MOD_LO_BASE + $07
 ASM_ERR_LINE_LO = MOD_LO_BASE + $08
 ASM_ERR_LINE_HI = MOD_LO_BASE + $09
 ASM_ERR_MSG     = MOD_LO_BASE + $0A
+.endif
 
 asm_show_err:
     ; --- 1. Write "ERR " prefix ---

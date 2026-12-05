@@ -24,10 +24,10 @@
 ;
 ; ── Color scheme (C64 color indices) ────────────────────────────────────────
 ;
-;   Line numbers  COL_LINENUM  cyan    (6)
-;   Keywords      COL_KEYWORD  yellow  (7)
-;   Strings       COL_STRING   green   (5)
-;   REM comments  COL_REM      gray3  (15)
+;   Line numbers  COL_LINENUM  yellow     (7)
+;   Keywords      COL_KEYWORD  cyan       (3)
+;   Strings       COL_STRING   green      (5)
+;   REM comments  COL_REM      dark gray (11)
 ;   Everything else            SETTING_FG (user's text color)
 ;
 ;   Plain text files (IS_BASIC = 0): uniform SETTING_FG, cheap early-out.
@@ -117,7 +117,7 @@ STATE_ASM_STRING  = 10   ; inside "..." in operand
 ; ── Assembly color constants ─────────────────────────────────────────────────
 ; Deliberately reuse BASIC color values for visual consistency.
 
-COL_ASM_LABEL     = 6    ; cyan  — labels
+COL_ASM_LABEL     = 3    ; cyan  — labels (was 6, which is blue: unreadable on black)
 COL_ASM_MNEM      = 7    ; yellow — mnemonics (LDA, JSR, etc.)
 COL_ASM_DIRECTIVE = 8    ; orange — .byte .word .org .text *=
 COL_ASM_COMMENT   = 15   ; light gray — ; comments

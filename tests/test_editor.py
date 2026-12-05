@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""End-to-end tests for the editor's load / save / module paths.
+
+Runs the real C64 editor (build/editor.prg) on an emulated 6502 (py65),
+with the Kernal entry points stubbed by a small fake drive whose "disk"
+is a dict of files.  Module loads go through the same stub, so the real
+MODTOK / MODDET / MODDIS binaries from build/ run exactly as the editor
+calls them.  Keys are scripted through GETIN.
+
+Covers the ways a document or a file used to be lost:
+  * a file larger than the buffer was truncated without a word and stayed
+    a clean, named document (the next save replaced the original);
+  * a text file whose first byte is a control code (an empty first line)
+    was taken for a binary and disassembled;
+  * a BASIC program whose listing is more than about half the buffer
+    loaded but could not be saved;
+  * a BASIC load without MODDET left token bytes flagged as BASIC;
+  * F8 > Disassemble replaced an unsaved document without asking, and a
+    disassembly kept the name of the file it was made from.
+
+Usage:
+    bash make_petproject.sh      # produces build/*.prg
+    python3 tests/test_editor.py
+
+Requires: pip install py65
+"""
+
+import re
+import sys
+from pathlib import Path
+
+from py65.devices.mpu6502 import MPU
+
+REPO = Path(__file__).resolve().parent.parent
+BUILD = REPO / "build"
+
+SETLFS, SETNAM, OPEN, CLOSE = 0xFFBA, 0xFFBD, 0xFFC0, 0xFFC3
+CHKIN, CHKOUT, CLRCHN = 0xFFC6, 0xFFC9, 0xFFCC
+CHRIN, CHROUT, READST, GETIN, LOAD = 0xFFCF, 0xFFD2, 0xFFB7, 0xFFE4, 0xFFD5
+
+KEY_STOP, KEY_RETURN, KEY_DOWN = 0x03, 0x0D, 0x11
+KEY_F3, KEY_F5, KEY_F8 = 0x86, 0x87, 0x8C
+
+MODULES = ("MODTOK", "MODDET", "MODDIS")
+
+
+def symbols():
+    syms = {}
+    for line in (BUILD / "editor.dbg").read_text().splitlines():
+        if line.startswith("sym"):
+            m = re.search(r'name="([^"]+)".*?val=0x([0-9A-Fa-f]+)', line)
+            if m:
+                syms.setdefault(m.group(1), int(m.group(2), 16))
+    return syms
+
+
+SYM = symbols()
+WB, WBE = SYM["work_buf"], SYM["work_buf_end"]
+
+
+def screen_text(codes):
+    codes = [c & 0x7F for c in codes]  # reverse video (the modal bar) reads the same
+    return "".join(chr(c + 64) if 1 <= c <= 26 else chr(c) for c in codes)
+
+
+class Editor:
+    """The editor on a 6502 with a fake drive 8."""
+
+    def __init__(self, files=None, modules=MODULES):
+        self.mpu = MPU()
+        self.mem = self.mpu.memory
+        self.files = dict(files or {})
+        for name in modules:
+            self.files[name] = (BUILD / f"{name.lower()}.prg").read_bytes()
+        self.loads = []  # names passed to Kernal LOAD (module loads)
+        self.status_rows = set()  # every distinct status-row text seen
+        self.st = 0
+        self.lfs = (0, 0, 0)
+        self.name = b""
+        self.chan = {}  # lfn -> {"sa", "name", "data", "pos", "missing"}
+        self.cin = self.cout = None
+        prg = (BUILD / "editor.prg").read_bytes()
+        load = prg[0] | (prg[1] << 8)
+        self.mem[load : load + len(prg) - 2] = list(prg[2:])
+        for a in range(0xE000, 0x10000):
+            self.mem[a] = 0x60
+        self.mem[0xBA] = 8  # booted from drive 8
+        self.mpu.pc, self.mpu.sp = load + 12, 0xFF
+        self.keys([])  # run the cold start up to the first idle poll
+
+    # ---- Kernal stubs ----------------------------------------------------
+    def _open(self):
+        lfn, _, sa = self.lfs
+        name = self.name
+        ch = {"sa": sa, "name": name, "pos": 0, "missing": False, "data": b""}
+        if sa == 15:
+            ch["data"] = b"00, OK,00,00\r"
+        elif sa == 1:
+            ch["name"] = name.split(b":", 1)[1] if name.startswith(b"@") else name
+            ch["data"] = bytearray()
+        elif name.decode("latin1") in self.files:
+            ch["data"] = self.files[name.decode("latin1")]
+        else:
+            ch["missing"] = True
+        self.chan[lfn] = ch
+        self.st = 0
+
+    def _chrin(self):
+        ch = self.chan[self.cin]
+        if ch["missing"] or ch["pos"] >= len(ch["data"]):
+            self.st |= 0x42
+            return 0x0D
+        b = ch["data"][ch["pos"]]
+        ch["pos"] += 1
+        self.st = 0x40 if ch["pos"] == len(ch["data"]) else 0
+        return b
+
+    def _load(self):
+        m, name = self.mpu, self.name.decode("latin1")
+        self.loads.append(name)
+        if name not in self.files:
+            m.a = 4
+            return False
+        prg = self.files[name]
+        addr = prg[0] | (prg[1] << 8)
+        self.mem[addr : addr + len(prg) - 2] = list(prg[2:])
+        end = addr + len(prg) - 2
+        m.x, m.y = end & 0xFF, end >> 8
+        return True
+
+    def _kernal(self, pc):
+        """Emulate the Kernal call at pc; False = stop (GETIN, out of keys)."""
+        m, mem = self.mpu, self.mem
+        ok = True
+        if pc == GETIN:
+            ret = mem[0x100 + ((m.sp + 1) & 0xFF)] | (mem[0x100 + ((m.sp + 2) & 0xFF)] << 8)
+            nxt = ret + 1
+            # "jsr GETIN / bne <that jsr>" is a keyboard-buffer flush loop
+            flush = mem[nxt] == 0xD0 and nxt + 2 + ((mem[nxt + 1] ^ 0x80) - 0x80) == ret - 2
+            if flush:
+                m.a = 0
+            elif self._keys:
+                m.a = self._keys.pop(0)
+            else:
+                return False
+            m.p = (m.p & ~0x82) | (0x02 if m.a == 0 else 0) | (m.a & 0x80)
+        elif pc == SETLFS:
+            self.lfs = (m.a, m.x, m.y)
+        elif pc == SETNAM:
+            addr = m.x | (m.y << 8)
+            self.name = bytes(mem[addr : addr + m.a])
+        elif pc == OPEN:
+            self._open()
+        elif pc == CLOSE:
+            ch = self.chan.pop(m.a, None)
+            if ch and ch["sa"] == 1:
+                self.files[ch["name"].decode("latin1")] = bytes(ch["data"])
+        elif pc == CHKIN:
+            self.cin, self.st = m.x, 0
+        elif pc == CHKOUT:
+            self.cout, self.st = m.x, 0
+        elif pc == CLRCHN:
+            self.cin = self.cout = None
+        elif pc == CHRIN:
+            m.a = self._chrin()
+        elif pc == CHROUT:
+            if self.cout is not None:
+                self.chan[self.cout]["data"].append(m.a)
+        elif pc == READST:
+            m.a = self.st
+            m.p = (m.p & ~0x82) | (0x02 if m.a == 0 else 0) | (m.a & 0x80)
+        elif pc == LOAD:
+            ok = self._load()
+        m.p = (m.p & ~1) | (0 if ok else 1)
+        lo, hi = mem[0x100 + ((m.sp + 1) & 0xFF)], mem[0x100 + ((m.sp + 2) & 0xFF)]
+        m.sp = (m.sp + 2) & 0xFF
+        m.pc = (((hi << 8) | lo) + 1) & 0xFFFF
+        return True
+
+    def keys(self, keys, max_steps=400_000_000):
+        """Feed keys; return once the editor asks for one more."""
+        self._keys = list(keys)
+        m, mem = self.mpu, self.mem
+        for n in range(max_steps):
+            if not n & 255:
+                mem[0xA2] = (mem[0xA2] + 1) & 0xFF  # jiffy clock
+                if not n & 0xFFF:
+                    self._note_status()
+            if m.pc >= 0xE000:
+                if not self._kernal(m.pc):
+                    self._note_status()
+                    return
+            else:
+                m.step()
+        raise AssertionError(f"runaway at ${m.pc:04x}")
+
+    def _note_status(self):
+        self.status_rows.add(screen_text(self.mem[0x400:0x428]).rstrip())
+
+    # ---- document access -------------------------------------------------
+    def w16(self, addr):
+        return self.mem[addr] | (self.mem[addr + 1] << 8)
+
+    def text(self):
+        gs, ge = self.w16(SYM["GAP_START"]), self.w16(SYM["GAP_END"])
+        return bytes(self.mem[WB:gs]) + bytes(self.mem[ge:WBE])
+
+    def set_text(self, text, basic, name=b"", dirty=True):
+        """Put a document in the buffer as if it had been typed."""
+        mem = self.mem
+        mem[WB : WB + len(text)] = list(text)
+        gs = WB + len(text)
+        mem[SYM["GAP_START"]], mem[SYM["GAP_START"] + 1] = gs & 0xFF, gs >> 8
+        mem[SYM["GAP_END"]], mem[SYM["GAP_END"] + 1] = WBE & 0xFF, WBE >> 8
+        mem[SYM["IS_BASIC"]] = 0xFF if basic else 0
+        mem[SYM["IS_DIRTY"]] = 0xFF if dirty else 0
+        mem[SYM["IS_NEW_FILE"]] = 0 if name else 0xFF
+        mem[SYM["FNAME_BUF"] : SYM["FNAME_BUF"] + len(name)] = list(name)
+        mem[SYM["FNAME_LEN"]] = len(name)
+        self.keys([0x0C])  # CTRL+L: redraw, resync the viewport
+
+    def flag(self, name):
+        return self.mem[SYM[name]]
+
+    def fname(self):
+        a = SYM["FNAME_BUF"]
+        return bytes(self.mem[a : a + self.flag("FNAME_LEN")])
+
+    def saw(self, text):
+        return any(row.startswith(text) for row in self.status_rows)
+
+
+def check(cond, what):
+    assert cond, what
+    print(f"ok: {what}")
+
+
+def load_keys(name):
+    return [KEY_F3] + list(name) + [KEY_RETURN]
+
+
+def test_oversized_load():
+    big = b"".join(b"; LINE %d OF A LONG SOURCE FILE\r" % i for i in range(1200))
+    assert len(big) > WBE - WB
+    ed = Editor({"BIG": big})
+    ed.set_text(b"", basic=False, dirty=False)
+    ed.keys(load_keys(b"BIG"))
+    check(ed.saw("FILE TOO LARGE"), "a file bigger than the buffer is reported")
+    check(
+        ed.fname() == b"" and ed.flag("IS_NEW_FILE") and ed.flag("IS_DIRTY"),
+        "and what was read is an unnamed, unsaved document",
+    )
+    check(ed.text() == big[: WBE - WB] and ed.files["BIG"] == big, "nothing else changed")
+    # a file that fits exactly is not "too large"
+    fits = big[: WBE - WB]
+    ed = Editor({"FITS": fits})
+    ed.keys(load_keys(b"FITS"))
+    check(
+        ed.text() == fits and ed.fname() == b"FITS" and not ed.saw("FILE TOO LARGE"),
+        "a file that exactly fills the buffer loads normally",
+    )
+
+
+def test_text_or_binary():
+    src = b"\r; STARTS WITH AN EMPTY LINE\r*=$C000\r LDA #1\r RTS\r"
+    ed = Editor({"SRC": src, "ONE": b"\r", "ML": bytes.fromhex("00c0a90160")})
+    ed.keys(load_keys(b"SRC"))
+    check(
+        ed.text() == src and not ed.loads and ed.fname() == b"SRC",
+        "a text file starting with an empty line loads as text",
+    )
+    ed.keys(load_keys(b"ONE"))
+    check(ed.text() == b"\r" and not ed.loads, "so does a one-byte file")
+    ed.keys(load_keys(b"ML"))
+    check(
+        ed.loads == ["MODDIS"] and ed.text().startswith(b".ORG $C000\r    LDA #$01"),
+        "a PRG with a load address is still disassembled",
+    )
+    check(ed.fname() == b"", "and the listing does not keep the binary's name")
+    # a load address whose lo byte is printable: the hi byte gives it away
+    ed = Editor({"ML2": bytes.fromhex("2008a90160")})
+    ed.keys(load_keys(b"ML2"))
+    check(ed.text().startswith(b".ORG $0820\r"), "a binary at $0820 is not taken for text")
+
+
+def test_large_basic_save():
+    line = b'%d PRINT"HELLO WORLD";A$:GOSUB 1000:IF X=1 THEN GOTO 20\r'
+    src = b"".join(line % i for i in range(10, 2900, 10))
+    assert 2 * len(src) > WBE - WB  # text + tokens cannot sit side by side
+    ed = Editor()
+    ed.set_text(src, basic=True, name=b"PROG")
+    ed.keys([KEY_F5, KEY_RETURN])
+    prg = ed.files.get("PROG", b"")
+    check(
+        prg[:2] == b"\x01\x08" and prg[-2:] == b"\x00\x00" and len(prg) > 10000,
+        "a 16K BASIC listing saves as a tokenized PRG",
+    )
+    check(ed.text() == src and not ed.flag("IS_DIRTY"), "and the text is back, clean")
+    ed.keys([0x0E])  # CTRL+N, nothing to confirm
+    ed.keys(load_keys(b"PROG"))
+    check(ed.text() == src and ed.flag("IS_BASIC"), "and it loads back to the same listing")
+
+
+def test_basic_load_without_moddet():
+    prog = bytes.fromhex("0108 0b08 0a00 99224849 2200 0000".replace(" ", ""))
+    ed = Editor({"PROG": prog}, modules=("MODTOK",))
+    ed.set_text(b"10 REM OLD\r", basic=True, name=b"OLD", dirty=False)
+    ed.keys(load_keys(b"PROG"))
+    check(ed.saw("MODULE NOT FOUND"), "a BASIC load without MODDET says so")
+    check(
+        ed.text() == b"" and ed.fname() == b"" and ed.flag("IS_NEW_FILE"),
+        "and leaves an empty new document, not token bytes flagged as BASIC",
+    )
+    check(ed.files["PROG"] == prog, "the file on disk is untouched")
+
+
+def test_disassemble_asks_first():
+    src = b"*=$C000\r LDA #1\r RTS\r"
+    pick = [KEY_F8, KEY_DOWN, KEY_RETURN]  # F8 > Disassemble
+    ed = Editor()
+    ed.set_text(src, basic=False, name=b"SRC")
+    ed.keys(pick)
+    check(ed.saw("SAVE BEFORE DISASM (Y/N)?"), "Disassemble asks when there are unsaved changes")
+    ed.keys([KEY_STOP])
+    check(ed.text() == src and not ed.loads, "STOP cancels: the document is unchanged")
+    ed.keys(pick + [ord("N")])
+    check(
+        ed.loads == ["MODDIS"] and ed.text().startswith(b".ORG $"),
+        "N goes ahead and disassembles",
+    )
+    check(ed.fname() == b"", "and the result does not keep the source's name")
+    ed = Editor()
+    ed.set_text(src, basic=False, name=b"SRC", dirty=False)
+    ed.keys(pick)
+    check(
+        ed.loads == ["MODDIS"] and not ed.saw("SAVE BEFORE DISASM"),
+        "a saved document is disassembled without a prompt",
+    )
+
+
+def main():
+    for name in ("editor",) + tuple(m.lower() for m in MODULES):
+        if not (BUILD / f"{name}.prg").exists():
+            sys.exit(f"build/{name}.prg not found — run: bash make_petproject.sh")
+    test_oversized_load()
+    test_text_or_binary()
+    test_large_basic_save()
+    test_basic_load_without_moddet()
+    test_disassemble_asks_first()
+    print("\nall editor tests passed")
+
+
+if __name__ == "__main__":
+    main()

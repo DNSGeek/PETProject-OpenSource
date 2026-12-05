@@ -57,6 +57,7 @@ jobs:
           /tmp/venv/bin/pip install --quiet py65
           /tmp/venv/bin/python tests/test_include.py
           /tmp/venv/bin/python tests/test_modules.py
+          /tmp/venv/bin/python tests/test_editor.py
 
       - name: Upload disk image artifact
         uses: actions/upload-artifact@v4

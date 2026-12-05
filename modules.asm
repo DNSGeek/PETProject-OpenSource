@@ -588,6 +588,16 @@ run_selected_module:
     lda MOD_SEL_ROW
     cmp #1                      ; DISASSEMBLE
     bne :+
+    ; The disassembly REPLACES the document, and Disassemble sits one row
+    ; under Assemble: with unsaved changes, ask first, as new/load/quit do.
+    lda IS_DIRTY
+    beq @dis_go
+    lda #<dis_dirty_text
+    ldx #>dis_dirty_text
+    jsr dirty_prompt            ; C=1 → cancelled, or the save didn't happen
+    bcc @dis_go
+    rts
+@dis_go:
     jsr compact_gap             ; TXT_PTR = end of the now-linear content
     ldx TXT_PTR
     lda TXT_PTR+1
@@ -611,7 +621,14 @@ run_selected_module:
     ; longer matches what is on disk, so the new/load/quit prompts must fire.
     lda #$FF
     sta IS_DIRTY
-    rts
+    ; A disassembly is a new document: don't let F5 offer the name of the
+    ; file it was made from (accepting it would replace that file).
+    lda MOD_SEL_ROW
+    cmp #1
+    bne :+
+    lda #0
+    sta FNAME_LEN
+:   rts
 @not_replaced:
 
     cmp #$04
@@ -641,6 +658,11 @@ run_selected_module:
     jsr mpop_show_error
 @done:
     rts
+
+dis_dirty_text:
+    ; "SAVE BEFORE DISASM (Y/N)?" in screen codes
+    .byte $13,$01,$16,$05,$20,$02,$05,$06,$0F,$12,$05,$20,$04,$09,$13,$01,$13,$0D
+    .byte $20,$28,$19,$2F,$0E,$29,$3F, 0
 
 ; ============================================================================
 ; run_module_by_index — populate params, load and call module X.

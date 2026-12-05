@@ -1,5 +1,6 @@
 ; ============================================================================
 ; modasm.asm  -  Two-pass 6502 assembler module for PETProject
+; (pass 2 runs twice: once to verify, then to write — see "Pass 2: verify")
 ;
 ; Loaded at $A000 by the editor (BASIC ROM paged out: $01=$36).
 ; Kernal remains mapped throughout  -  channel I/O works normally.
@@ -127,7 +128,7 @@ MODE_REL = 12
 ASM_STATE       = MOD_LO_BASE
 ASM_PC_LO       = ASM_STATE + $00   ; current program counter lo
 ASM_PC_HI       = ASM_STATE + $01   ; current program counter hi
-ASM_PASS        = ASM_STATE + $02   ; 0=pass1, 1=pass2
+ASM_PASS        = ASM_STATE + $02   ; 0=pass1, 1=verify (pass-2 logic, no output), 2=emit
 ASM_SYM_LO      = ASM_STATE + $03   ; symbol count lo
 ASM_SYM_HI      = ASM_STATE + $04   ; symbol count hi
 ASM_LINE_LO     = ASM_STATE + $05   ; current line number lo
@@ -441,46 +442,35 @@ assemble:
     lda ASM_PC_HI
     sta ASM_P1END_HI
 
-    ; ---- Pass 2: emit code ----
-    ; Only if no errors in pass 1
+    ; ---- Pass 2: verify ----
+    ; Same work as the emit pass below, but nothing is written.  Errors
+    ; that only show up once every label is known (an undefined label, a
+    ; branch out of range, a phase error) are caught here, BEFORE the
+    ; output file is opened: open_output replaces an existing file
+    ; ("@0:"), so failing after it left a truncated PRG where the last
+    ; good build used to be.
     lda ASM_ERR
     bne @done_err
 
     lda #1
     sta ASM_PASS
+    jsr run_pass2
+    lda ASM_ERR
+    bne @done_err
 
-    ; Reset PC for pass 2.  (open_output writes ASM_LOAD, set by pass 1.)
-    lda #$01
-    sta ASM_PC_LO
-    lda #$08
-    sta ASM_PC_HI
-    lda #0
-    sta ASM_LINE_LO
-    sta ASM_LINE_HI
+    ; ---- Pass 3: emit code ----
+    lda #2
+    sta ASM_PASS
 
     ; Open output file  -  needs IRQ for serial bus
+    ; (open_output writes ASM_LOAD, set by pass 1.)
     cli
     jsr open_output
     sei
     bcc :+
     jmp @done_err               ; open failed  -  error already set
 :
-
-    jsr run_pass
-
-    ; Phase check: both passes must end at the same PC, or the sizes the
-    ; two passes assigned diverged somewhere and every byte after that
-    ; point is misplaced in the output.  set_err keeps only the first
-    ; error, so a real pass-2 error still takes precedence.
-    lda ASM_PC_LO
-    cmp ASM_P1END_LO
-    bne @phase_err
-    lda ASM_PC_HI
-    cmp ASM_P1END_HI
-    beq @phase_ok
-@phase_err:
-    jsr set_err_phase
-@phase_ok:
+    jsr run_pass2
 
     ; Close output file  -  needs IRQ for serial bus
     cli
@@ -511,6 +501,37 @@ assemble:
     ; modules.asm restores $01=$37 after our RTS returns to it.
     zp_restore ZP_SAVE
     cli                         ; re-enable IRQ before returning
+    rts
+
+; ============================================================================
+; run_pass2  -  one pass with pass-2 semantics (ASM_PASS = 1 verify, 2 emit):
+; reset the PC and line counter, walk the source, then the phase check.
+; ============================================================================
+
+run_pass2:
+    lda #$01
+    sta ASM_PC_LO
+    lda #$08
+    sta ASM_PC_HI
+    lda #0
+    sta ASM_LINE_LO
+    sta ASM_LINE_HI
+
+    jsr run_pass
+
+    ; Phase check: both passes must end at the same PC, or the sizes the
+    ; two passes assigned diverged somewhere and every byte after that
+    ; point is misplaced in the output.  set_err keeps only the first
+    ; error, so a real pass-2 error still takes precedence.
+    lda ASM_PC_LO
+    cmp ASM_P1END_LO
+    bne @phase_err
+    lda ASM_PC_HI
+    cmp ASM_P1END_HI
+    beq @phase_ok
+@phase_err:
+    jsr set_err_phase
+@phase_ok:
     rts
 
 ; ============================================================================
@@ -1957,7 +1978,8 @@ set_org:
     sta TMP2+1                  ; TMP2 = gap size
     bcc @back
     lda ASM_PASS
-    beq @move                   ; pass 1: only the PC moves
+    cmp #2
+    bne @move                   ; pass 1 / verify: only the PC moves
 @fill:
     lda TMP2
     ora TMP2+1
@@ -2116,14 +2138,16 @@ emit_instruction:
     sec
     rts
 
-; emit_byte  -  place the output byte A at the PC, in either pass.
-; Pass 1 only notes the position (mark_emit); pass 2 also writes it.
+; emit_byte  -  place the output byte A at the PC, in any pass.
+; Pass 1 and the verify pass only note the position (mark_emit); the
+; emit pass also writes it.
 ; C=1 on an output error.  Clobbers A.
 emit_byte:
     pha
     jsr mark_emit
     lda ASM_PASS
-    bne @write
+    cmp #2
+    beq @write
     pla
     clc
     rts

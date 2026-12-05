@@ -715,6 +715,29 @@ def main():
     expect_output(assemble(example), expected, "manual section 13 example")
     print("ok: the manual's complete example")
 
+    # 24. Errors that only show once every label is known (an undefined
+    #     label, a branch out of range, a phase error) must be reported
+    #     before the output file is opened: the open replaces an existing
+    #     file ("@0:"), so failing after it used to leave a truncated PRG
+    #     where the last good build was.
+    good = bytes.fromhex("00c0 a901 60")
+    for src, err in (
+        ("*=$C000\n jmp nowhere\n", "BAD OPERAND"),
+        ("*=$C000\n bne far\n*=$C100\nfar: rts\n", "BRANCH RANGE"),
+        ("*=$C000\n lda zp\n rts\n*=$C010\n*=$0010\nzp: .byte 0\n", None),
+    ):
+        m = Machine(src.upper(), {"OUT": good})
+        m.run()
+        m.check_clean_finish()
+        assert m.status == 1, f"{src!r}: expected an error"
+        if err:
+            assert m.err_msg == err, f"{src!r}: {m.err_msg!r}"
+        assert m.output == good, f"{src!r}: the existing output was touched"
+    # ...and a clean source still replaces it, includes and all
+    m = assemble("*=$C000\n.include \"I\"\n rts\n".upper(), {"OUT": good, "I": b" LDA #2\r"})
+    expect_output(m, bytes.fromhex("00c0 a902 60"), "clean build replaces the file")
+    print("ok: a failed assembly leaves the previous output file alone")
+
     print("\nall include tests passed")
 
 

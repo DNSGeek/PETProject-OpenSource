@@ -36,6 +36,11 @@ NUM_TRACKS = 35
 DIR_TRACK = 18
 BAM_SECTOR = 0
 FIRST_DIR_SEC = 1
+# Sector interleave, as the 1541's own DOS lays files out.  A drive is not
+# ready for the very next sector by the time it has handed one over, so with
+# consecutive sectors every block of a LOAD waits most of a revolution.
+FILE_INTERLEAVE = 10
+DIR_INTERLEAVE = 3
 D64_SIZE = sum(SECTORS_PER_TRACK) * 256  # 174,848 bytes
 
 
@@ -108,9 +113,8 @@ class D64:
         self._data = bytearray(D64_SIZE)
         self._name = name[:16].upper()
         self._id = disk_id[:2].upper()
-        # Allocation cursor — starts at track 1
+        # Allocation cursor — the track files are being placed on
         self._alloc_track = 1
-        self._alloc_sector = 0
 
         self._init_bam()
         self._init_dir()
@@ -129,10 +133,9 @@ class D64:
             raise ValueError(f"boot sector must be 256 bytes, got {len(sector)}")
         if sector[:3] != b"CBM":
             raise ValueError('boot sector must start with "CBM"')
-        if (self._alloc_track, self._alloc_sector) != (1, 0):
+        if not self._bam_is_free(1, 0):
             raise RuntimeError("set_boot_sector must be called before adding files")
         self._bam_alloc(1, 0)
-        self._alloc_sector = 1
         self._wr(1, 0, 0, sector)
 
     # ── internal helpers ────────────────────────────────────────────────────
@@ -175,52 +178,60 @@ class D64:
     def _bam_free_count(self, track):
         return self._data[self._bam_entry_offset(track)]
 
+    def _bam_is_free(self, track, sector):
+        eoff = self._bam_entry_offset(track)
+        return bool(self._data[eoff + 1 + sector // 8] & (1 << (sector % 8)))
+
+    def _free_from(self, track, start):
+        """First free sector on track at or after start, wrapping; or None."""
+        ns = SECTORS_PER_TRACK[track]
+        for i in range(ns):
+            s = (start + i) % ns
+            if self._bam_is_free(track, s):
+                return s
+        return None
+
     # ── sector allocation ───────────────────────────────────────────────────
 
-    def _alloc_next(self):
-        """Return (track, sector) of next free sector, updating cursor."""
-        for _ in range(NUM_TRACKS * 22):
+    def _alloc_next(self, prev=None):
+        """Allocate the next sector of a file; return (track, sector).
+
+        prev is the file's previous sector, or None for its first.  A file
+        continues FILE_INTERLEAVE sectors further round the same track (the
+        first free one from there); it starts, or moves on when the track
+        is full, at the lowest free sector of the next track with room.
+        """
+        if prev is not None and prev[0] == self._alloc_track:
+            s = self._free_from(prev[0], prev[1] + FILE_INTERLEAVE)
+            if s is not None:
+                self._bam_alloc(prev[0], s)
+                return prev[0], s
+        while self._alloc_track <= NUM_TRACKS:
             t = self._alloc_track
-            if t > NUM_TRACKS:
-                raise RuntimeError("Disk full")
-            if t == DIR_TRACK:  # skip directory track for data files
-                self._alloc_track += 1
-                self._alloc_sector = 0
-                continue
-            ns = SECTORS_PER_TRACK[t]
-            if self._alloc_sector >= ns:
-                self._alloc_track += 1
-                self._alloc_sector = 0
-                continue
-            s = self._alloc_sector
-            self._alloc_sector += 1
-            self._bam_alloc(t, s)
-            return t, s
+            if t != DIR_TRACK:  # the directory track holds no file data
+                s = self._free_from(t, 0)
+                if s is not None:
+                    self._bam_alloc(t, s)
+                    return t, s
+            self._alloc_track += 1
         raise RuntimeError("Disk full")
 
-    def _alloc_dir_sector(self):
-        """Allocate a new directory expansion sector from track 18 (sectors 2-18)."""
-        ns = SECTORS_PER_TRACK[DIR_TRACK]
-        eoff = self._bam_entry_offset(DIR_TRACK)
-        bits = (
-            self._data[eoff + 1]
-            | (self._data[eoff + 2] << 8)
-            | (self._data[eoff + 3] << 16)
-        )
-        for s in range(2, ns):  # 0=BAM, 1=first-dir already used
-            if bits & (1 << s):  # bit set = free
-                self._data[eoff] -= 1  # decrement free count
-                bits &= ~(1 << s)
-                self._data[eoff + 1] = bits & 0xFF
-                self._data[eoff + 2] = (bits >> 8) & 0xFF
-                self._data[eoff + 3] = (bits >> 16) & 0xFF
-                # Zero-init the new sector and mark it as the last
-                base = sec_off(DIR_TRACK, s)
-                self._data[base : base + 256] = bytearray(256)
-                self._data[base] = 0x00
-                self._data[base + 1] = 0xFF
-                return s
-        raise RuntimeError("Track 18 full — no room for more directory sectors")
+    def _alloc_dir_sector(self, prev):
+        """Allocate a directory expansion sector on track 18.
+
+        prev is the directory sector it will follow; the new one is the
+        first free sector DIR_INTERLEAVE or more further round the track.
+        """
+        s = self._free_from(DIR_TRACK, prev + DIR_INTERLEAVE)
+        if s is None:
+            raise RuntimeError("Track 18 full — no room for more directory sectors")
+        self._bam_alloc(DIR_TRACK, s)
+        # Zero-init the new sector and mark it as the last
+        base = sec_off(DIR_TRACK, s)
+        self._data[base : base + 256] = bytearray(256)
+        self._data[base] = 0x00
+        self._data[base + 1] = 0xFF
+        return s
 
     def _write_dir_entry(self, filename, first_t, first_s, num_blocks, ftype=0x82):
         """Write a directory entry, expanding into a new sector if needed."""
@@ -246,7 +257,7 @@ class D64:
                     return
             # Sector is full — expand the directory if this is the last sector
             if next_t == 0:
-                new_s = self._alloc_dir_sector()
+                new_s = self._alloc_dir_sector(ds)
                 self._data[base] = DIR_TRACK  # link to new sector
                 self._data[base + 1] = new_s
                 dt, ds = DIR_TRACK, new_s
@@ -266,7 +277,9 @@ class D64:
             chunks = [bytes(0)]
 
         # Allocate sectors
-        sectors = [self._alloc_next() for _ in chunks]
+        sectors = []
+        for _ in chunks:
+            sectors.append(self._alloc_next(sectors[-1] if sectors else None))
 
         # Write sectors with chaining
         for i, (t, s) in enumerate(sectors):

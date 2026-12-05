@@ -16,9 +16,9 @@
 ;   from any installed fastloader.
 ;
 ; User file save path: simple synchronous OPEN/CHKOUT/CHROUT with "@0:"
-;   overwrite prefix.  BASIC files are tokenized via MODTOK before
-;   writing, detokenized via MODDET after, to keep work_buf in plain text
-;   throughout.
+;   overwrite prefix.  A BASIC program is tokenized by MODTOK straight
+;   to the file; work_buf stays plain text throughout and a save never
+;   changes it.
 ; ============================================================================
 
 PROMPT_NAME_COL   = 6
@@ -359,66 +359,15 @@ load_body:
 
 ; ============================================================================
 ; do_save_file — F5 handler
+;
+; A save only reads the buffer. A text file is written as the two runs of
+; text either side of the gap; a BASIC program is tokenized by MODTOK
+; straight to the file. Nothing is moved, so the cursor, the viewport and
+; the text are exactly where they were when it is over, whatever happened
+; — and a failed BASIC save can no longer leave tokens in the editor.
 ; ============================================================================
 
 do_save_file:
-    ; The cursor IS the gap, and saving closes the gap up (below): remember
-    ; where the cursor is so @done can put it back.  Compacting only moves
-    ; the text AFTER the cursor, so its address stays good.
-    lda GAP_START
-    sta SAVE_CUR
-    lda GAP_START+1
-    sta SAVE_CUR+1
-    lda CURSOR_ROW
-    sta SAVE_ROW
-
-    ; ---- Compact gap so content is contiguous ----
-    jsr compact_gap                 ; TXT_PTR = one-past-end of content
-
-; ---- Ensure content ends with CR ----
-    lda TXT_PTR
-    cmp #<work_buf
-    bne @check_last_cr
-    lda TXT_PTR+1
-    cmp #>work_buf
-    beq @no_append_cr           ; empty buffer
-
-@check_last_cr:
-    ; Read byte at TXT_PTR-1 using Y offset trick: set ptr to TXT_PTR-1
-    ; Use TMP as the peek pointer to avoid corrupting TXT_PTR
-    lda TXT_PTR
-    sta TMP
-    lda TXT_PTR+1
-    sta TMP+1
-    lda TMP
-    bne :+
-    dec TMP+1
-:   dec TMP
-    ldy #0
-    lda (TMP),y                 ; read last byte — TMP untouched after this
-    cmp #PET_CR
-    beq @no_append_cr
-    lda TXT_PTR+1               ; buffer exactly full: no room for the CR,
-    cmp #>work_buf_end          ; and writing it would land past the end
-    bne :+
-    lda TXT_PTR
-    cmp #<work_buf_end
-    beq @no_append_cr
-:   lda #PET_CR
-    ldy #0
-    sta (TXT_PTR),y
-    inc TXT_PTR
-    bne @no_append_cr
-    inc TXT_PTR+1
-
-@no_append_cr:
-    ; Re-open gap at end of compacted content (IO_END = content end too)
-    ldx TXT_PTR
-    lda TXT_PTR+1
-    stx IO_END_LO
-    sta IO_END_HI
-    jsr gap_at_xa
-
     ; ---- If new file, ask BASIC or plain text? ----
     lda IS_NEW_FILE
     beq @skip_basic_prompt          ; $00 = not new, IS_BASIC already set
@@ -448,24 +397,82 @@ do_save_file:
     ; ---- Build "@0:<filename>" in IO_NAME_BUF ----
     jsr build_save_name             ; A = total length
 
-    ; ---- If BASIC, tokenize before writing ----
     lda IS_BASIC
-    beq @skip_tokenize
-    jsr save_run_modtok
-    lda MOD_STATUS
-    cmp #$02
-    bne @tok_err
-    lda MOD_NEW_END_LO
+    beq @text
+    jsr save_basic                  ; C=1: failed, already reported
+    bcs @done
+    bcc @written                    ; (always)
+
+    ; ---- Plain text: the two runs of text, then a final CR if needed ----
+@text:
+    jsr save_open                   ; C=1: failed, already reported
+    bcs @done
+    lda #PET_CR
+    sta SAVE_LAST                   ; an empty document gets no CR added
+    lda #<work_buf
+    sta BUF_PTR
+    lda #>work_buf
+    sta BUF_PTR+1
+    lda GAP_START
     sta IO_END_LO
-    lda MOD_NEW_END_HI
+    lda GAP_START+1
     sta IO_END_HI
-    jmp @skip_tokenize
-@tok_err:
+    jsr save_run
+    bcs @write_err
+    lda GAP_END
+    sta BUF_PTR
+    lda GAP_END+1
+    sta BUF_PTR+1
+    lda #<work_buf_end
+    sta IO_END_LO
+    lda #>work_buf_end
+    sta IO_END_HI
+    jsr save_run
+    bcs @write_err
+    ; A text file ends with a CR. If the text does not, the file gets one
+    ; all the same; the document is left as it is.
+    lda SAVE_LAST
+    cmp #PET_CR
+    beq @written
+    lda #PET_CR
+    jsr CHROUT
+    jsr READST
+    beq @written
+
+@write_err:
+    sta IO_STATUS
+    jsr save_close
     jsr show_io_error
-    jmp @restore_gap
+    jmp @done
 
-@skip_tokenize:
+@written:
+    jsr save_close
 
+    ; A serial drive reports write protect, disk full and the like only on
+    ; its error channel — OPEN, CHROUT and READST all look clean. Ask it
+    ; before calling the file saved.
+    jsr drive_error
+    bcc :+
+    jsr show_io_error
+    jmp @done                       ; IS_DIRTY stays set
+:
+    lda #0
+    sta IS_NEW_FILE
+    sta IS_DIRTY
+
+@done:
+    jsr render_status
+    jsr render_viewport
+    jsr draw_cursor
+    rts
+
+; ----------------------------------------------------------------------------
+; save_open — open IO_NAME_BUF for writing and make it the output channel.
+; C=0 open. C=1 failed: closed again and "I/O ERROR" shown.
+; save_close — back to the screen, close the file.
+; ----------------------------------------------------------------------------
+
+save_open:
     ; ---- SETLFS: LA=IO_LA, device=SETTING_DRIVE, SA=1 (write) ----
     lda #IO_LA
     ldx SETTING_DRIVE
@@ -478,166 +485,165 @@ do_save_file:
     ldy #>IO_NAME_BUF
     jsr SETNAM
 
-    ; ---- OPEN ----
     jsr OPEN
-    bcc :+
-    jmp @close_err                  ; LFN is registered even when OPEN fails
-:
+    bcs @err                        ; LFN is registered even when OPEN fails
     jsr READST
-    beq :+
-    jmp @close_err
-:
-    ; ---- CHKOUT: redirect output to our file ----
+    bne @err
     ldx #IO_LA
-    jsr CHKOUT
-    bcc :+
-    jmp @close_err
-:
+    jsr CHKOUT                      ; redirect output to our file
+    bcs @err
+    rts                             ; C=0
+@err:
+    jsr save_close
+    jsr READST
+    sta IO_STATUS
+    jsr show_io_error
+    sec
+    rts
 
-    ; ---- Write bytes from work_buf to content end ----
-    lda #<work_buf
-    sta BUF_PTR
-    lda #>work_buf
-    sta BUF_PTR+1
+save_close:
+    jsr CLRCHN
+    lda #IO_LA
+    jmp CLOSE
 
-@write_loop:
+; ----------------------------------------------------------------------------
+; save_run — write the bytes [BUF_PTR, IO_END) to the output channel.
+; C=0 written; SAVE_LAST = the last byte written, untouched if there were
+; none. C=1 write error: A = ST.
+; ----------------------------------------------------------------------------
+
+save_run:
     lda BUF_PTR
     cmp IO_END_LO
-    bne @write_byte
+    bne @byte
     lda BUF_PTR+1
     cmp IO_END_HI
-    beq @write_done
-
-@write_byte:
+    bne @byte
+    clc
+    rts
+@byte:
     ldy #0
     lda (BUF_PTR),y
+    sta SAVE_LAST
     jsr CHROUT
-
-    ; Check status after write
-    jsr READST
-    bne @write_err
-
+    jsr READST                      ; status after the write
+    bne @err
     inc BUF_PTR
-    bne @write_loop
+    bne save_run
     inc BUF_PTR+1
-    jmp @write_loop
-
-@write_err:
-    sta IO_STATUS
-    jsr CLRCHN
-    lda #IO_LA
-    jsr CLOSE
-    jsr show_io_error
-    jmp @recover_text
-
-@write_done:
-    jsr CLRCHN
-    lda #IO_LA
-    jsr CLOSE
-
-    ; A serial drive reports write protect, disk full and the like only on
-    ; its error channel — OPEN, CHROUT and READST all look clean. Ask it
-    ; before calling the file saved.
-    jsr drive_error
-    bcc :+
-    jsr show_io_error
-    jmp @recover_text               ; IS_DIRTY stays set
-:
-    lda #0
-    sta IS_NEW_FILE
-    sta IS_DIRTY
-
-    lda IS_BASIC
-    beq @done
-    jsr save_redetokenize
-    jmp @done
-
-@restore_gap:
-    ; Tokenize failed — restore gap pointers to plain-text content end
-    ldx TXT_PTR
-    lda TXT_PTR+1
-    jsr gap_at_xa
-    jmp @done
-
-@close_err:
-    jsr CLRCHN
-    lda #IO_LA
-    jsr CLOSE
-    jmp @show_err
-
-@io_err:
-@show_err:
-    jsr READST
-    sta IO_STATUS
-    jsr show_io_error
-    ; fall through to @recover_text
-
-@recover_text:
-    ; Every error label below @skip_tokenize can only be reached after a
-    ; BASIC buffer has been tokenized in place.  A failed save must not
-    ; leave the user editing raw token bytes, so detokenize back to text.
-    lda IS_BASIC
-    beq @done
-    jsr save_redetokenize
-
-@done:
-    jsr save_restore_cursor         ; every exit: saved, failed or cancelled
-    jsr render_status
-    jsr render_viewport
-    jsr draw_cursor
+    bne save_run                    ; (always)
+@err:
+    sec
     rts
 
 ; ----------------------------------------------------------------------------
-; save_restore_cursor — put the cursor back where it was before the save
-; closed the gap (SAVE_CUR / SAVE_ROW, set at do_save_file), on the same
-; screen row.  Every path through do_save_file left the gap at the END of
-; the text, so F5 — even a cancelled one — moved the cursor there; in a
-; text file the screen still showed it in the old place and the next key
-; typed at the end of the document.
-; A BASIC save rebuilds the text (MODTOK, MODDET), so there the position
-; is the same offset into the listing — the same spot unless something
-; ahead of it changed length ('?' comes back as PRINT).  If the document
-; is now shorter than that offset, the cursor stays at its end.
-; Clobbers: A, X, Y, TXT_PTR, TMP.
+; save_basic — tokenize the program to IO_NAME_BUF with MODTOK.
+;
+; MODTOK reads the text where it is, as the two runs either side of the
+; gap, and writes the PRG itself. It is called twice: first to check that
+; the program would load again (the listing MODDET makes can be longer
+; than the text: '?' comes back as PRINT), and only then, with the file
+; open, to write. The file is not opened — and the old one not replaced —
+; until MODTOK is in memory and the check has passed.
+;
+; MODTOK wants each run to end at the end of a line, so the gap is moved
+; to the start of the next line for the duration and put back afterwards;
+; the byte after the text is set to CR in case the last line has none
+; (see @guard).
+;
+; C=0: written, the file still open (the caller closes it and asks the
+; drive how it went). C=1: not saved, already reported, nothing open.
+; Clobbers: A, X, Y, TXT_PTR, LPTR, MOD_* params.
 ; ----------------------------------------------------------------------------
 
-save_restore_cursor:
-@slide:
-    lda SAVE_CUR                    ; gap still right of the old cursor?
+save_basic:
+    ldx #5                          ; module index 5 = MODTOK (hidden module)
+    jsr load_module                 ; C=1: not on the program disk (reported)
+    bcc :+
+    rts
+:
+    ; ---- Gap to a line boundary ----
+    lda GAP_START
+    sta SAVE_CUR
+    lda GAP_START+1
+    sta SAVE_CUR+1
+@to_line_end:
+    jsr at_line_end                 ; C=1: on the line's CR, or at the end
+    php
+    jsr cursor_right                ; (over the CR: the gap is then at a line start)
+    plp
+    bcc @to_line_end
+
+    ; ---- A CR after the last byte of text ----
+@guard:
+    ; The last line may not end in one, and MODTOK reads up to the CR
+    ; that ends a line. The byte after the text is free to hold it: it is
+    ; the first byte of the gap when the text ends there, and otherwise
+    ; work_buf_end, which is the spare byte kept after the buffer.
+    lda GAP_END
+    cmp #<work_buf_end
+    bne @text_ends_at_buf_end
+    lda GAP_END+1
+    cmp #>work_buf_end
+    bne @text_ends_at_buf_end
+    lda GAP_START
+    ldx GAP_START+1
+    bne @put                        ; (always: not page 0)
+@text_ends_at_buf_end:
+    lda #<work_buf_end
+    ldx #>work_buf_end
+@put:
+    sta TXT_PTR
+    stx TXT_PTR+1
+    lda #PET_CR
+    ldy #0
+    sta (TXT_PTR),y
+
+    ; ---- Check ----
+    jsr run_sel_loaded              ; MOD_COMMAND = 0: check
+    lda MOD_STATUS
+    beq @open
+    cmp #$03                        ; listing would not fit the buffer on load
+    bne :+
+    jsr show_too_big
+    jmp @failed
+:   cmp #$01                        ; (reported by the module runner)
+    beq @failed
+    jsr show_io_error
+    jmp @failed
+
+    ; ---- Write ----
+@open:
+    jsr save_open
+    bcs @failed
+    jsr mod_fill_params
+    lda #1
+    sta MOD_COMMAND                 ; write
+    jsr mod_call
+    lda MOD_STATUS
+    beq @ok
+    lda MOD_NEW_END_LO              ; ST from the failed write
+    sta IO_STATUS
+    jsr save_close
+    jsr show_io_error
+@failed:
+    jsr @gap_back
+    sec
+    rts
+@ok:
+    jsr @gap_back
+    clc
+    rts
+
+@gap_back:
+    lda SAVE_CUR                    ; gap still right of the cursor?
     cmp GAP_START
     lda SAVE_CUR+1
     sbc GAP_START+1
-    bcs @placed
+    bcs :+
     jsr cursor_left
-    jmp @slide
-@placed:
-    lda SAVE_ROW
-    jmp anchor_cursor_row           ; tail call: TOP_LINE, CURSOR_ROW/COL
-
-; ----------------------------------------------------------------------------
-; save_redetokenize — after a BASIC save attempt (successful or failed), run
-; MODDET to restore work_buf to plain text.  do_save_file's exit puts the
-; cursor and the viewport back (save_restore_cursor).
-; On return: GAP_START set from MOD_NEW_END, GAP_END = work_buf_end (moddet).
-; ----------------------------------------------------------------------------
-
-save_redetokenize:
-    jsr load_run_moddet
-    bcc @text_back
-    ; The text did not come back (MODDET missing from the program disk;
-    ; MODTOK has already checked that the listing fits).  The buffer still
-    ; holds the tokenized program.
-    lda IS_DIRTY
-    bne :+
-    jmp new_file_reset      ; it was saved: start empty rather than show tokens
-:   ; The save failed too, so these bytes are the only copy.  Keep them as
-    ; an unnamed raw document: saved as it stands (answer N to "BASIC?")
-    ; it is the tokenized PRG.
-    lda #0
-    sta IS_BASIC
-    sta FNAME_LEN
-@text_back:
-    rts
+    jmp @gap_back
+:   rts
 
 ; ============================================================================
 ; load_run_moddet — auto-detokenize work_buf after loading a BASIC PRG.
@@ -646,9 +652,7 @@ save_redetokenize:
 ; On return: C=0 and GAP_START set from MOD_NEW_END, GAP_END = work_buf_end;
 ; or C=1 if there is no listing (MOD_STATUS says why: $01 = MODDET ran out
 ; of room, anything else = it never ran).  The gap is then left where the
-; caller put it — it used to be moved to BUF_PTR, which on the save path
-; is not the content end at all — and the caller decides what the buffer
-; is now.
+; caller put it, and the caller decides what the buffer is now.
 ; Clobbers: A, X, Y, LPTR, MOD_* params.
 ; ============================================================================
 
@@ -718,23 +722,6 @@ gap_at_xa:
     lda #>work_buf_end
     sta GAP_END+1
     rts
-
-; ============================================================================
-; save_run_modtok — auto-tokenize work_buf before writing a BASIC save.
-;
-; Populates the module parameter block and calls MODTOK (module index 1).
-; On return: MOD_NEW_END holds the end of the tokenized bytes in work_buf.
-; MOD_STATUS = $02 on success, $01 on error.
-; The gap buffer is NOT updated — caller restores it after the disk write.
-; Clobbers: A, X, Y, LPTR, FNAME_BUF, FNAME_LEN, MOD_* params.
-; ============================================================================
-
-save_run_modtok:
-    ; The gap must be compacted before this call (do_save_file already did it).
-    ; GAP_START currently = IO_END = content end after compact_gap.
-    ; We need to tell MODTOK where the content ends via MOD_GAP_START.
-    ldx #5                          ; module index 5 = MODTOK (hidden module)
-    jmp run_module_by_index         ; tail call — RTS from there returns to caller
 
 ; ============================================================================
 ; prompt_basic_or_text — show "BASIC (Y/N)?" on status bar for new files.

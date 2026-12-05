@@ -2653,7 +2653,7 @@ at_line_end:
 ; anchor_cursor_row — scroll so the cursor's line is on content row A
 ; (0..CONTENT_ROWS-1), or as near it as the start of the document allows,
 ; then ensure_cursor_visible.  Used when the cursor drops below the window
-; (row CONTENT_ROWS-1) and to put the view back after a save.
+; (row CONTENT_ROWS-1).
 ; ============================================================================
 anchor_cursor_row:
     ; Walk backward from cursor (GAP_START) through pre-gap content to find
@@ -2788,7 +2788,7 @@ do_insert:
 ; insert_return — insert a CR at the cursor, with BASIC auto-line-numbering.
 ;
 ; The buffer is kept in plain PETSCII text throughout (keywords are matched by
-; the colorizer and tokenized only transiently by MODTOK at save time), so we
+; the colorizer, and tokenized by MODTOK only on their way to disk), so we
 ; do NOT tokenize the line here.
 ;
 ; Auto-numbering fires only when ALL of these hold:
@@ -3676,8 +3676,8 @@ FNAME_STASH:     .res 17            ; FNAME_BUF+FNAME_LEN saved around a load
 DSK_PEND_FNAME:  .res 16            ; MODDSK's chosen file, adopted on load
 DSK_PEND_LEN:    .res 1
 DSK_PEND_TYPE:   .res 1             ; its CBM type byte ($81 = SEQ)
-SAVE_CUR:        .res 2             ; cursor (GAP_START) before a save closed the gap
-SAVE_ROW:        .res 1             ; and the screen row it was on
+SAVE_CUR:        .res 2             ; cursor (GAP_START) while a BASIC save has the gap moved
+SAVE_LAST:       .res 1             ; last byte a text save wrote
 IO_STATUS:       .res 1             ; ST value captured after file operations
 PROMPT_IS_SAVE:  .res 1
 LOAD_AS_SOURCE:  .res 1             ; F6 load: 1 = force SEQ source (",S,R", no
@@ -3725,5 +3725,8 @@ work_buf_end = EDITOR_BUF_BASE + EDITOR_BUF_SIZE
 .else
 work_buf:      .res BUF_SIZE
 work_buf_end:                      ; label sits immediately after work_buf
+               .res 1              ; spare byte after the buffer: save_basic
+                                   ; puts a CR here for MODTOK when the
+                                   ; text runs to the end without one
 .endif
 .segment "CODE"

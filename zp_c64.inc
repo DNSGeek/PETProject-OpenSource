@@ -15,7 +15,7 @@
 ;                            +2 = $F9  COPY_DST / BASIC_ADDR
 ;                            +4 = $FB  SRC_PTR  / DSK_PTR
 ;                            +6 = $FD  DST_PTR  / DSK_PTR2
-;   $FF       ZP_OVFLAG    staging overflow flag (modtok, modsct)
+;   $FF       ZP_OVFLAG    staging overflow flag (modsct)
 ;
 ; Why these are free on a C64: $3A-$3F belongs to BASIC and $F7-$FA to the
 ; RS-232 buffer pointers, neither of which is live while a module runs;

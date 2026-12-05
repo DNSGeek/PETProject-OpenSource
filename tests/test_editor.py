@@ -24,7 +24,8 @@ files.
 
 And the screen: syntax colours, the one-row and cursor-only repaints
 against a full redraw, sideways scrolling in steps, the settings popover
-leaving the text's colours alone, and cycle budgets for the common keys.
+leaving the text's colours alone, and cycle budgets for the common keys;
+and that a save, text or BASIC, only reads the buffer.
 
 Usage:
     bash make_petproject.sh      # produces build/*.prg
@@ -364,7 +365,10 @@ def test_large_basic_save():
         prg[:2] == b"\x01\x08" and prg[-2:] == b"\x00\x00" and len(prg) > 10000,
         "a 16K BASIC listing saves as a tokenized PRG",
     )
-    check(ed.text() == src and not ed.flag("IS_DIRTY"), "and the text is back, clean")
+    check(
+        ed.text() == src and not ed.flag("IS_DIRTY") and ed.loads == ["MODTOK"],
+        "the text never left the buffer, and MODDET was not needed to restore it",
+    )
     ed.keys([0x0E])  # CTRL+N, nothing to confirm
     ed.keys(load_keys(b"PROG"))
     check(
@@ -447,7 +451,7 @@ def test_save_keeps_cursor():
     ed.keys([KEY_F5, KEY_RETURN])
     check(
         ed.text() == prog and cursor(ed) == before and "PROG" in ed.files,
-        "a BASIC save (tokenize, write, detokenize) keeps it too",
+        "a BASIC save keeps it too",
     )
 
 
@@ -689,6 +693,95 @@ def test_speed():
     )
 
 
+# ---- saving only reads the buffer --------------------------------------------
+
+
+def test_save_reads_only():
+    text = b"; ONE\r LDA #1\r; LAST LINE, NO CR"
+    ed = Editor()
+    ed.place(text, 9, basic=False, name=b"SRC", dirty=True)
+    gap = ed.gap()
+    ed.keys([KEY_F5, KEY_RETURN])
+    check(
+        ed.files.get("SRC") == text + b"\r",
+        "a text file is written from both sides of the gap, with a final CR",
+    )
+    check(
+        ed.text() == text and ed.gap() == gap and not ed.flag("IS_DIRTY"),
+        "and the document is exactly as it was",
+    )
+    prog = b'10 PRINT"A";:GOTO 30\r20 REM\r30 ?"LAST LINE, NO CR"'
+    for cur in (0, 15, len(prog)):
+        ed = Editor()
+        ed.place(prog, cur, basic=True, name=b"PROG", dirty=True)
+        gap = ed.gap()
+        ed.keys([KEY_F5, KEY_RETURN])
+        prg = ed.files.get("PROG", b"")
+        assert prg[:2] == b"\x01\x08" and prg.endswith(b'\x99"LAST LINE, NO CR"\0\0\0')
+        assert ed.text() == prog and ed.gap() == gap and ed.loads == ["MODTOK"]
+    print("ok: a BASIC save leaves text and cursor alone, wherever the cursor is")
+    # the buffer nearly full, the last line without a CR
+    line = b'%d PRINT"HELLO WORLD";A$:GOSUB 1000:IF X=1 THEN GOTO 20\r'
+    full = b"".join(line % i for i in range(10, 9000, 10))[: WBE - WB - 6] + b":PRINT"
+    assert len(full) == WBE - WB and full[-7] != 0x0D
+    prog = full[40:]
+    ed = Editor()
+    ed.place(prog, 100, basic=True, name=b"BIG", dirty=True)
+    ed.keys([KEY_F5, KEY_RETURN])
+    prg = ed.files.get("BIG", b"")
+    check(
+        prg.endswith(b":\x99\0\0\0") and ed.text() == prog and not ed.flag("IS_DIRTY"),
+        "also with 40 bytes free in the buffer",
+    )
+    # Full to the last byte, a listing cannot be loaded again (MODDET needs
+    # two bytes to turn round in): refused, with nothing written.
+    ed = Editor()
+    ed.place(full, 100, basic=True, name=b"FULL", dirty=True)
+    ed.keys([KEY_F5, KEY_RETURN])
+    check(
+        ed.saw("FILE TOO LARGE") and "FULL" not in ed.files and ed.text() == full,
+        "a buffer full to its last byte is refused before the file is opened",
+    )
+
+
+def test_basic_save_failures():
+    prog = b"".join(b'%d PRINT"LINE";I:GOSUB 500\r' % i for i in range(10, 600, 10))
+    old = b"\x01\x08OLD VERSION"
+
+    def editor(**kw):
+        ed = Editor({"PROG": old}, **kw)
+        ed.place(prog, 200, basic=True, name=b"PROG", dirty=True)
+        return ed, ed.gap()
+
+    def untouched(ed, gap):
+        return ed.text() == prog and ed.gap() == gap and ed.flag("IS_DIRTY")
+
+    ed, gap = editor(modules=("MODDET",))
+    ed.keys([KEY_F5, KEY_RETURN])
+    check(
+        ed.saw("MODULE NOT FOUND") and ed.files["PROG"] == old and untouched(ed, gap),
+        "without MODTOK nothing is written and the old file stays",
+    )
+    ed, gap = editor()
+    ed.fail_after = 300
+    ed.keys([KEY_F5, KEY_RETURN])
+    check(
+        ed.saw("I/O ERROR") and untouched(ed, gap),
+        "a write error is reported and the text is still there, unsaved",
+    )
+    # '?' comes back as PRINT: a listing that would outgrow the buffer on
+    # load is refused before the file is opened
+    big = b"".join(b"%d ?A:?B:?C:?D\r" % i for i in range(1, 2000))[: WBE - WB - 50]
+    big = big[: big.rfind(b"\r") + 1]
+    ed = Editor({"PROG": old})
+    ed.place(big, 50, basic=True, name=b"PROG", dirty=True)
+    ed.keys([KEY_F5, KEY_RETURN])
+    check(
+        ed.saw("FILE TOO LARGE") and ed.files["PROG"] == old and ed.text() == big,
+        "a program that could not be loaded again is refused, the old file kept",
+    )
+
+
 def main():
     for name in ("editor",) + tuple(m.lower() for m in MODULES):
         if not (BUILD / f"{name}.prg").exists():
@@ -706,6 +799,8 @@ def main():
     test_sideways_scroll()
     test_settings_popover()
     test_speed()
+    test_save_reads_only()
+    test_basic_save_failures()
     print("\nall editor tests passed")
 
 

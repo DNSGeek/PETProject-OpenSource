@@ -6,8 +6,10 @@ Runs the real assembled C64 modules (build/*.prg) on an emulated 6502
 parameter block at $0212, editor gap pointers in zero page $02-$05.
 
 Covers MODTOK/MODDET (tokenize + detokenize round trip, REM/DATA literals,
-overflow restore, streaming a listing too big to hold next to its tokens), MODREN (ON...GOTO lists, a split gap, the in-place
-overtake guard), MODSFR (find / find next / replace / delete, case
+MODTOK writing the PRG to the output channel from either side of the gap,
+its up-front check that the program would load again, lines too long for
+its line buffer, write errors), MODREN (ON...GOTO lists, a split gap, the
+in-place overtake guard), MODSFR (find / find next / replace / delete, case
 folding, the gap-full guard), driven by a scripted GETIN key queue,
 MODSCT (the script tokenizer; REU DMA emulated on writes to $DF01), and
 MODDIS (a final instruction cut short by the end of the binary, output
@@ -32,8 +34,14 @@ BUF = 0x3000
 BUF_END = 0x9000  # 24 K, like the C64 editor's buffer
 RETURN_TO = 0xCFF0  # sentinel return address for the module's RTS
 GETIN = 0xFFE4
+CHROUT = 0xFFD2
+READST = 0xFFB7
 JIFFY_LO = 0xA2
 KEY_STOP = 0x03
+
+# MODTOK: MOD_COMMAND values and the statuses it returns
+TOK_CHECK, TOK_WRITE = 0, 1
+TOK_OK, TOK_TOO_LARGE, TOK_WRITE_ERR = 0x00, 0x03, 0x06
 
 
 def reu_dma(mem, reu):
@@ -63,6 +71,10 @@ def run_module(
     keys=None,
     fill=None,
     reu=None,
+    command=0,
+    out=None,
+    fail_after=None,
+    guard=None,
 ):
     """Run module `name` on the gap buffer [pre | gap | post].
 
@@ -71,6 +83,9 @@ def run_module(
     `reu` (a bytearray), a write to $DF01 runs that DMA against it. With
     `fill`, the module's 4 K region is pre-filled with that byte, standing
     in for whatever a previously loaded module left past the image.
+    `command` is MOD_COMMAND. With `out` (a bytearray), CHROUT appends to it
+    and READST returns 0 - or $83 once `fail_after` bytes have been written.
+    `guard` is an address to put a CR at (see tokenize).
 
     Returns (status, linear output or None, memory).
     """
@@ -86,13 +101,15 @@ def run_module(
     ge = buf_end - len(post)
     mem[BUF:gs] = list(pre)
     mem[ge:buf_end] = list(post)
+    if guard is not None:
+        mem[guard : guard + 2] = [0x0D, 0x54]  # CR, then a "T" nobody should read
 
     def w16(addr, val):
         mem[addr] = val & 0xFF
         mem[addr + 1] = val >> 8
 
     mem[0x0212] = 0x4D  # MOD_MAGIC
-    mem[0x0213] = 0  # MOD_COMMAND
+    mem[0x0213] = command  # MOD_COMMAND
     mem[0x021C] = 8  # MOD_DRIVE
     mem[0x021D] = 0  # MOD_DIALECT
     mem[0x021E] = 0xFF  # MOD_STATUS
@@ -116,6 +133,17 @@ def run_module(
     for n in range(max_steps):
         if m.pc == RETURN_TO:
             break
+        if out is not None:
+            if m.pc == CHROUT:
+                out.append(m.a)  # and on to the RTS there
+            elif m.pc == READST:
+                failed = fail_after is not None and len(out) >= fail_after
+                m.a = 0x83 if failed else 0
+                m.p &= ~(m.ZERO | m.NEGATIVE)
+                m.p |= (m.ZERO if m.a == 0 else 0) | (m.a & m.NEGATIVE)
+                ret = m.stPop() | (m.stPop() << 8)
+                m.pc = ret + 1
+                continue
         if keys is not None:
             if not n & 63:
                 mem[JIFFY_LO] = (mem[JIFFY_LO] + 1) & 0xFF
@@ -144,6 +172,58 @@ def check(cond, what):
     print(f"ok: {what}")
 
 
+def walk(prg):
+    """Check a BASIC PRG's structure; return its lines as (number, body)."""
+    assert prg[:2] == b"\x01\x08", f"load address: {prg[:2]!r}"
+    lines, pos = [], 2
+    while True:
+        link = prg[pos] | (prg[pos + 1] << 8)
+        if link == 0:
+            assert pos + 2 == len(prg), "bytes after the end marker"
+            return lines
+        end = prg.index(0, pos + 4)
+        assert link == 0x0801 + end + 1 - 2, f"link of the line at {pos}"
+        lines.append((prg[pos + 2] | (prg[pos + 3] << 8), prg[pos + 4 : end]))
+        pos = end + 1
+
+
+def tokenize(pre, post=b"", buf_end=BUF_END, fail_after=None, **kw):
+    """Save [pre | gap | post] the way the editor does: MODTOK's check,
+    then, if that passes, its write. As in the editor, the byte after the
+    text holds a CR (and here the one after that a letter). Returns (status, the PRG written or None, memory).
+    """
+    guard = buf_end if post else BUF + len(pre)
+
+    def run(command, out):
+        prg = (BUILD / "modtok.prg").read_bytes()
+        assert guard < (prg[0] | (prg[1] << 8)) or guard >= 0xD000
+        return run_module(
+            "modtok",
+            pre,
+            post,
+            buf_end=buf_end,
+            command=command,
+            out=out,
+            fail_after=fail_after,
+            guard=guard,
+            **kw,
+        )
+
+    out = bytearray()
+    st, _, mem = run(TOK_CHECK, out)
+    assert not out, "the check wrote to the file"
+    text = bytes(mem[BUF : BUF + len(pre)]) + bytes(mem[buf_end - len(post) : buf_end])
+    assert text == pre + post, "the check changed the text"
+    if st != TOK_OK:
+        return st, None, mem
+    st, _, mem = run(TOK_WRITE, out)
+    text = bytes(mem[BUF : BUF + len(pre)]) + bytes(mem[buf_end - len(post) : buf_end])
+    assert text == pre + post, "the write changed the text"
+    if st == TOK_OK:
+        walk(out)
+    return st, bytes(out), mem
+
+
 def test_tokenize_round_trip():
     cases = [
         # graphics and shifted letters after REM stay literal
@@ -153,8 +233,8 @@ def test_tokenize_round_trip():
         b'10 FORI=1TO9:NEXT\r20 ?"HI";:REM\r',
     ]
     for src in cases:
-        st, tok, _ = run_module("modtok", src)
-        assert st == 0x02, f"modtok status ${st:02x} for {src!r}"
+        st, tok, _ = tokenize(src)
+        assert st == TOK_OK, f"modtok status ${st:02x} for {src!r}"
         st, back, _ = run_module("moddet", tok)
         assert st == 0x02, f"moddet status ${st:02x}"
         expected = src.replace(b"?", b"PRINT")
@@ -162,56 +242,111 @@ def test_tokenize_round_trip():
     print("ok: tokenize/detokenize round trip (REM, DATA, strings, ?)")
 
 
-def test_tokenize_overflow_restores_text():
-    src = b"".join(b'%d A$="XYZ"\r' % i for i in range(10, 400, 10))
-    end = BUF + len(src) + 2  # no room even for a streamed output
-    st, _, mem = run_module("modtok", src, buf_end=end)
+def test_tokenize_from_both_sides_of_the_gap():
+    src = b'10 PRINT"A":GOTO 30\r20 REM TWO\r\r30 FOR I=1 TO 9:NEXT\r40 END\r'
+    st, ref, _ = tokenize(src)
+    assert st == TOK_OK
+    numbers = [n for n, _ in walk(ref)]
+    check(numbers == [10, 20, 30, 40], "a program tokenizes to its four lines")
+    # the gap at every line start: same file
+    starts = [i + 1 for i, c in enumerate(src) if c == 0x0D] + [0]
+    same = all(tokenize(src[:i], src[i:])[1] == ref for i in starts)
+    check(same, "wherever the gap is, the text either side of it is one program")
+    # a last line without a CR, ending at the gap and at the end of the buffer
+    cut = src[:-1]
+    st1, a, _ = tokenize(cut)
+    st2, b, _ = tokenize(cut[:20], cut[20:])
     check(
-        st == 0x01 and bytes(mem[BUF : BUF + len(src)]) == src,
-        "modtok overflow fails and restores the text exactly",
+        st1 == TOK_OK and st2 == TOK_OK and a == ref and b == ref,
+        "a last line with no CR is still a line",
     )
-    # 30 bytes free is too little for text + tokens side by side, but
-    # enough for a stream: the save must go through and come back intact
-    end = BUF + len(src) + 30
-    st, out, _ = run_module("modtok", src, buf_end=end)
-    st2, back, _ = run_module("moddet", out, buf_end=end) if st == 0x02 else (0, b"", 0)
+    # ... and what lies beyond the CR after the text is not read as more
+    # of it (tokenize puts a "T" there)
+    st, out, _ = tokenize(b"10 PRIN")
+    check(st == TOK_OK and walk(out) == [(10, b"PRIN")], "nothing past the end is read")
+
+
+def test_tokenize_checks_before_writing():
+    # The PRG has to fit the buffer to be loaded again, and so has the
+    # listing MODDET makes of it. With no room to spare the save is
+    # refused before a byte is written (tokenize asserts that).
+    src = b"".join(b'%d A$="XYZ"\r' % i for i in range(10, 400, 10))
+    st, out, _ = tokenize(src, buf_end=BUF + len(src) + 2)
     check(
-        st == 0x02 and st2 == 0x02 and back == src,
-        "modtok streams when text + tokens exceed the buffer",
+        st == TOK_TOO_LARGE and out is None,
+        "a program too big to load again is refused",
+    )
+    end = BUF + len(src) + 60
+    st, out, _ = tokenize(src, buf_end=end)
+    st2, back, _ = (
+        run_module("moddet", out, buf_end=end) if st == TOK_OK else (0, b"", 0)
+    )
+    check(
+        st == TOK_OK and st2 == 0x02 and back == src,
+        "with a little room it is written, and loads back",
+    )
+    # a write error part-way: reported with the drive's status byte
+    st, out, mem = tokenize(src, fail_after=100)
+    check(
+        st == TOK_WRITE_ERR and mem[0x021F] == 0x83 and len(out) < 130,
+        "a write error stops the save at the end of that line",
+    )
+
+
+def test_tokenize_long_lines():
+    # A line is buffered so its link can go out first; one that outgrows
+    # the buffer is tokenized a second time straight to the file.
+    def prog(n):
+        return b'10 A=1\r20 PRINT"' + b"X" * n + b'":GOTO 10\r30 END\r'
+
+    ok = True
+    for n in (230, 238, 239, 240, 241, 300, 700):
+        st, out, _ = tokenize(prog(n))  # walk() checks every link
+        lines = walk(out) if st == TOK_OK else []
+        ok &= [x for x, _ in lines] == [10, 20, 30]
+        ok &= lines[1][1] == b'\x99"' + b"X" * n + b'":\x89 10'
+    check(ok, "lines around and past 256 bytes keep their link words right")
+    st, out, _ = tokenize(b"10 REM " + b"Y" * 600)
+    check(
+        st == TOK_OK and walk(out) == [(10, b"\x8f " + b"Y" * 600)],
+        "also a long last line with no CR",
     )
 
 
 def test_tokenize_large_program():
-    # A listing bigger than half the buffer: text + tokens can't sit side
-    # by side, so MODTOK has to stream over the source it has consumed.
-    # (Such a program loaded fine and then could never be saved.)
+    # A listing far bigger than half the buffer. (Tokenizing used to
+    # happen inside the buffer, and such a program could not be saved.)
     line = b'%d PRINT"HELLO WORLD";A$:GOSUB 1000:IF X=1 THEN GOTO 20\r'
     src = b"".join(line % i for i in range(10, 3600, 10))
     assert len(src) > 20000
-    st, out, _ = run_module("modtok", src)
-    st_ref, ref, _ = run_module("modtok", src, buf_end=0xBF00)  # roomy: no stream
+    st, out, _ = tokenize(src)
+    st_ref, ref, _ = tokenize(src, buf_end=0xBF00)
     check(
-        st == 0x02 and st_ref == 0x02 and out == ref,
+        st == TOK_OK and st_ref == TOK_OK and out == ref,
         "a 20K listing tokenizes, byte for byte as with room to spare",
     )
     st, back, _ = run_module("moddet", out)
     check(st == 0x02 and back == src, "and detokenizes back to the same text")
     # '?' grows to PRINT on the way back: with the buffer nearly full the
-    # listing would no longer fit, so the save is refused up front and
-    # the text is left alone (not saved and then lost).
+    # listing would no longer fit, so the save is refused up front (not
+    # written and then impossible to open).
     src = b"".join(b"%d ?A:?B:?C\r" % i for i in range(1, 300))
     end = BUF + len(src) + 100
-    st, _, mem = run_module("modtok", src, buf_end=end)
+    st, out, _ = tokenize(src, buf_end=end)
     check(
-        st == 0x01 and bytes(mem[BUF : BUF + len(src)]) == src,
-        "a save whose listing could not be restored is refused, text intact",
+        st == TOK_TOO_LARGE and out is None,
+        "a save whose listing could not be loaded again is refused",
     )
-    st, out, _ = run_module("modtok", src, buf_end=end + 4000)
+    st, out, _ = tokenize(src, buf_end=end + 4000)
     st2, back, _ = run_module("moddet", out, buf_end=end + 4000)
     check(
-        st == 0x02 and st2 == 0x02 and back == src.replace(b"?", b"PRINT"),
+        st == TOK_OK and st2 == 0x02 and back == src.replace(b"?", b"PRINT"),
         "and goes through once there is room for the longer listing",
     )
+    # the exact answer, not just the quick bound: one byte either side
+    need = max(len(out), len(back)) + 2
+    fits = [tokenize(src, buf_end=BUF + need + d)[0] for d in (-40, 400)]
+    check(fits == [TOK_TOO_LARGE, TOK_OK], "the check follows the real sizes")
 
 
 KEYWORDS = [
@@ -316,8 +451,8 @@ def test_every_keyword():
     # tokens $80-$D8 in order; each keyword alone on a line
     for tok, kw in enumerate(KEYWORDS, 0x80):
         src = b"10 " + kw.encode() + b"\r"
-        st, out, _ = run_module("modtok", src)
-        assert st == 0x02 and body(out) == bytes([tok]), f"{kw}: {out!r}"
+        st, out, _ = tokenize(src)
+        assert st == TOK_OK and body(out) == bytes([tok]), f"{kw}: {out!r}"
         st, back, _ = run_module("moddet", out)
         assert st == 0x02 and back == src, f"{kw}: {back!r}"
     print("ok: every keyword tokenizes to its token and back")
@@ -328,17 +463,17 @@ def test_extended_keywords_only_as_statements():
         return [b for b in body(out) if 0xCC <= b <= 0xD8]
 
     # as variables, PETProject's keywords stay letters a stock C64 can run
-    st, out, _ = run_module("modtok", b"10 DRIVE=8:PRINT STATUS:A=COPY+1\r")
-    check(st == 0x02 and ext(out) == [], "extended keywords as variables stay text")
+    st, out, _ = tokenize(b"10 DRIVE=8:PRINT STATUS:A=COPY+1\r")
+    check(st == TOK_OK and ext(out) == [], "extended keywords as variables stay text")
     # as statements (line start, after ':' and THEN) they still tokenize
-    st, out, _ = run_module("modtok", b'10 DRIVE 9: STATUS:RUNPROG"X"\r')
+    st, out, _ = tokenize(b'10 DRIVE 9: STATUS:RUNPROG"X"\r')
     check(
-        st == 0x02 and ext(out) == [0xD4, 0xD3, 0xCE],
+        st == TOK_OK and ext(out) == [0xD4, 0xD3, 0xCE],
         "extended keywords as statements tokenize",
     )
-    st, out, _ = run_module("modtok", b'10 IF X THEN DELETE"A":PRINT":DRIVE"\r')
+    st, out, _ = tokenize(b'10 IF X THEN DELETE"A":PRINT":DRIVE"\r')
     check(
-        st == 0x02 and ext(out) == [0xD0] and body(out)[4:7] == b"\xa7 \xd0",
+        st == TOK_OK and ext(out) == [0xD0] and body(out)[4:7] == b"\xa7 \xd0",
         "after THEN, not after a ':' inside a string",
     )
 
@@ -347,45 +482,49 @@ def test_shifted_abbreviations():
     # A shifted letter ends an abbreviation; the first entry in the
     # longest-first table that it fits wins (G<shift-O> is GOSUB, not GOTO).
     src = b"10 G\xcf20:P\xd2A:L\xc9:F\xcfI:NE\xd8:S\xd4:R\xc5\r"
-    st, out, _ = run_module("modtok", src)
+    st, out, _ = tokenize(src)
     want = b"\x8d20:\x98A:\x9b:\x81I:\x82:\xd3:\x8c"
-    check(st == 0x02 and body(out) == want, "shifted-letter abbreviations")
+    check(st == TOK_OK and body(out) == want, "shifted-letter abbreviations")
     # A shifted letter EQUAL to a keyword's final char is not an
     # abbreviation (F<shift-N> is not FN, T<shift-O> is not TO): that entry
     # doesn't match, and the search moves on. T<shift-O> used to compare on
     # past the keyword table's end into whatever memory followed it.
-    st, out, _ = run_module("modtok", b"10 PRINTF\xce(1)\r")
-    check(st == 0x02 and body(out) == b"\x99F\xce(1)", "F<shift-N> stays literal")
-    st, out, _ = run_module("modtok", b"10 FORI=1T\xcf9\r", max_steps=200_000)
+    st, out, _ = tokenize(b"10 PRINTF\xce(1)\r")
+    check(st == TOK_OK and body(out) == b"\x99F\xce(1)", "F<shift-N> stays literal")
+    st, out, _ = tokenize(b"10 FORI=1T\xcf9\r", max_steps=200_000)
     check(
-        st == 0x02 and body(out) == b"\x81I\xb21T\xcf9",
+        st == TOK_OK and body(out) == b"\x81I\xb21T\xcf9",
         "T<shift-O> stays literal and stays inside the table",
     )
     # keywords typed with a shifted final letter, garbage after the table
     for kw in (b"TO", b"FN", b"OR", b"IF", b"AND", b"NOT", b"END"):
         src = b"10 X=" + kw[:-1] + bytes([kw[-1] | 0x80]) + b"\r"
-        st, out, _ = run_module("modtok", src, max_steps=200_000, fill=0x41)
-        assert st == 0x02 and body(out).endswith(src[5:-1]), f"{src!r}: {out!r}"
+        st, out, _ = tokenize(src, max_steps=200_000, fill=0x41)
+        assert st == TOK_OK and body(out).endswith(src[5:-1]), f"{src!r}: {out!r}"
     print("ok: shifted final letters never complete a keyword")
 
 
 def test_tokenize_page_boundaries():
-    # the relocation/restore copies go a page at a time: lengths around
-    # page multiples, with and without room for the output
+    # the check's scan goes a page at a time: lengths around page
+    # multiples, either side of the gap, with and without room to spare
     line = b'10 PRINT"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":GOTO10\r'
     for n in (1, 255, 256, 257, 512, 513):
         src = (line * (n // len(line) + 1))[:n]
-        st, out, _ = run_module("modtok", src)
-        assert st == 0x02, f"len {n}: status ${st:02x}"
+        st, out, _ = tokenize(src)
+        assert st == TOK_OK, f"len {n}: status ${st:02x}"
         st, back, _ = run_module("moddet", out)
         assert st == 0x02, f"len {n}: moddet status ${st:02x}"
         # the cut-off last line has no CR, so compare by re-tokenizing
-        st, again, _ = run_module("modtok", back)
+        st, again, _ = tokenize(back)
         assert again == out, f"len {n}: re-tokenize differs"
-        end = BUF + n + 3
-        st, _, mem = run_module("modtok", src, buf_end=end)
-        assert st == 0x01 and bytes(mem[BUF : BUF + n]) == src, f"len {n}: restore"
-    print("ok: tokenize/restore across page boundaries")
+        cut = src.rfind(b"\r") + 1  # the gap goes at a line start
+        st, split, _ = tokenize(src[:cut], src[cut:])
+        assert split == out, f"len {n}: differs with the text split"
+        # The PRG is a few bytes longer than this text: it could not be
+        # loaded into a buffer the text only just fits.
+        st, tight, _ = tokenize(src, buf_end=BUF + n + 3)
+        assert st == TOK_TOO_LARGE and tight is None, f"len {n}: tight buffer"
+    print("ok: tokenize across page boundaries")
 
 
 def run_sct(src):
@@ -620,7 +759,9 @@ def main():
         if not (BUILD / f"{name}.prg").exists():
             sys.exit(f"build/{name}.prg not found — run: bash make_petproject.sh")
     test_tokenize_round_trip()
-    test_tokenize_overflow_restores_text()
+    test_tokenize_from_both_sides_of_the_gap()
+    test_tokenize_checks_before_writing()
+    test_tokenize_long_lines()
     test_tokenize_large_program()
     test_every_keyword()
     test_extended_keywords_only_as_statements()

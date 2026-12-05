@@ -117,11 +117,11 @@ wherever the block lands.
 | `$3A-$3B` | modtok, modsct, moddet, modasm, moddis, modren | `LINENO` / `KW_TOKEN`+`KW_XSAVE` / `TMP`        |
 | `$3C-$3D` | above + modscr, modscrh                        | `TMP16` / `TMP2` / `NZFLAG`+`KWTAB` / `HND_TMP` |
 | `$3E-$3F` | modtok, modsct, moddet, modasm, moddis, modren | `IN_STRING`+`AFTER_REM` / `TMP3` / `OVFLAG`     |
-| `$F7-$F8` | modtok, modsct, moddet                         | `LINK_PTR` / `COPY_SRC`                         |
+| `$F7-$F8` | modsct, moddet                                 | `LINK_PTR` / `COPY_SRC`                         |
 | `$F9-$FA` | modtok, modsct, moddet                         | `BASIC_ADDR` / `COPY_DST`                       |
 | `$FB-$FC` | all seven compute modules                      | `SRC_PTR`                                       |
 | `$FD-$FE` | all seven compute modules                      | `DST_PTR`                                       |
-| `$FF`     | modtok, modsct                                 | `OVFLAG`                                        |
+| `$FF`     | modsct                                         | `OVFLAG`                                        |
 
 ### Cross-tier alias
 
@@ -417,7 +417,9 @@ three ways instead (`layout.inc`, "C128"):
   loads at `$1300` (2.3 K lower than BASIC's `$1C01`, which is what makes it
   fit) and must end below `$4000` — `petproject_c128.cfg` makes that a link
   error. Today it ends at `$3885`.
-- **The buffer is bank 1, `$4000-$BFFF`: 32 K.** The editor runs with bank 1
+- **The buffer is bank 1, `$4000-$BFFF`: 32 K** (32,767 bytes; `$BFFF` is
+  the spare byte after the buffer, where a BASIC save puts a CR for modtok
+  when the last line has none). The editor runs with bank 1
   mapped (`C128_CFG_EDITOR`, `$4E`) and addresses the buffer natively, as on
   the C64; `work_buf`/`work_buf_end` are constants on this target instead of
   a `.res`. Load and save stream through `CHRIN`/`CHROUT`, which do not care
@@ -722,8 +724,8 @@ marked "verified in VICE" is now also confirmed on the machine.
    format change to buy back the last factor; not worth it. The README's
    fastloader-cartridge advice is now C64-only.
 3. **2 MHz bursts** — ✅ **done.** The module call wrapper in `modules.asm`
-   runs the compute-only modules — detokenize, tokenize, renumber,
-   disassemble (`c128_fast_ok`) — at 2 MHz with the display blanked, and
+   runs the compute-only modules — detokenize, renumber, disassemble
+   (`c128_fast_ok`) — at 2 MHz with the display blanked, and
    restores 1 MHz and the display on return (`c128_fast`/`c128_slow` in
    `editor.asm`). Excluded: modasm (writes its output file and reads
    includes mid-run; CIA-driven serial timing would break), moddsk (all
@@ -731,6 +733,10 @@ marked "verified in VICE" is now also confirmed on the machine.
    clock register reads 2 MHz at modtok's and moddet's entry and 1 MHz with
    the display re-enabled at the idle loop afterwards, and the save/reload
    round trip is pixel-identical to the 1 MHz run.
+   Since then modtok has left the list: it now writes the PRG to disk
+   itself, line by line, instead of tokenizing inside the buffer, so like
+   modasm it does KERNAL I/O mid-run and stays at 1 MHz. That change has
+   not been run on a C128 or in VICE.
 4. **Bigger buffer** via bank 1 — ✅ **done**, 32 K (up from 19.75 K on the
    first C128 layout and 24 K on the C64). See
    [Bank-1 buffer](#bank-1-buffer). The windowing scheme once feared turned

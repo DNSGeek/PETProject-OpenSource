@@ -154,9 +154,10 @@ mod_fname_9: mod_name {$4D,$4F,$44,$53,$43,$52}  ; MODSCR
 .ifdef TARGET_C128
 ; Which modules may run at 2 MHz with the screen blanked (index order as
 ; above): only those that do no KERNAL I/O and have no interactive UI.
-; modasm writes its output file and reads includes mid-run, moddsk is all
+; modasm and modtok write their output file mid-run (modasm reads includes
+; too), moddsk is all
 ; disk I/O, modsfr is a form the user drives; the script runner is absent.
-c128_fast_ok: .byte 0, 1, 1, 0, 1, 1, 0, 0, 0, 0
+c128_fast_ok: .byte 0, 1, 1, 0, 1, 0, 0, 0, 0, 0
 .endif
 
 mod_fname_lo: .byte <mod_fname_0, <mod_fname_1, <mod_fname_2, <mod_fname_3, <mod_fname_4, <mod_fname_5, <mod_fname_6, <mod_fname_7, <mod_fname_8, <mod_fname_9
@@ -687,7 +688,21 @@ dis_dirty_text:
 
 run_module_by_index:
     ; In: X = module index (0..9)
-    ;
+    jsr load_module
+    bcs :+
+    jmp run_sel_loaded
+:   rts                         ; not loaded: reported, MOD_STATUS = $00
+
+; ----------------------------------------------------------------------------
+; load_module — LOAD module X from the program disk; do not run it.
+; C=0 loaded. C=1 not loaded: "MODULE NOT FOUND" has been shown and
+; MOD_STATUS is $00.
+; The BASIC save path uses this on its own, so the module is in memory
+; before the output file is opened; everything else comes through
+; run_module_by_index. Run a loaded module with run_sel_loaded, or with
+; mod_fill_params + mod_call to adjust the parameters in between.
+; ----------------------------------------------------------------------------
+load_module:
     ; NOTE: Do NOT populate MOD_BUF/GAP/STATUS here.
     ; The kernal LOAD routine uses page-2 ZP and may also touch FN/IO
     ; areas; the param block at $0212-$0222 is filled at run_sel_loaded,
@@ -763,11 +778,25 @@ run_module_by_index:
     lda #0
     jsr LOAD
     bcc :+
-    jmp run_sel_load_err        ; bcs branch was out of range (>127 bytes)
-:
-    jmp run_sel_loaded
+    jsr mpop_show_load_error
+    ; Mark the failure as already-reported: leaving MOD_STATUS at $FF made
+    ; run_selected_module's @check_err stack a second blocking "MODULE
+    ; ERROR" message right after "MODULE NOT FOUND".
+    lda #$00
+    sta MOD_STATUS
+    sec
+:   rts
 
+; ----------------------------------------------------------------------------
+; run_sel_loaded — run the module load_module just loaded: fill the
+; parameter block, call it, act on its status.
+; mod_fill_params / mod_call are the two halves.
+; ----------------------------------------------------------------------------
 run_sel_loaded:
+    jsr mod_fill_params
+    jmp mod_call
+
+mod_fill_params:
     ; ---- Populate param block HERE (after all kernal I/O) ----
     ; Kernal LOAD touches page-2 areas during its work.  Filling the param
     ; block after the load completes ensures the module sees correct
@@ -805,7 +834,9 @@ run_sel_loaded:
 
     lda #$FF
     sta MOD_STATUS
+    rts
 
+mod_call:
     ; ---- Set up LPTR for the indirect JMP to the module entry point ----
     ; With Kernal LOAD, the load address IS the module's entry point —
     ; there's no PRG header sitting at the load address (LOAD stripped it).
@@ -951,15 +982,6 @@ run_sel_loaded:
     jsr mpop_show_error
     rts
 @ok:
-    rts
-
-run_sel_load_err:
-    jsr mpop_show_load_error
-    ; Mark the failure as already-reported: leaving MOD_STATUS at $FF made
-    ; run_selected_module's @check_err stack a second blocking "MODULE
-    ; ERROR" message right after "MODULE NOT FOUND".
-    lda #$00
-    sta MOD_STATUS
     rts
 
 ; ============================================================================

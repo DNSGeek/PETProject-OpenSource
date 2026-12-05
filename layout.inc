@@ -62,7 +62,9 @@ LAYOUT_INC_INCLUDED = 1
 EDITOR_LOAD     = $1300
 EDITOR_END      = $4000
 EDITOR_BUF_BASE = $4000         ; in bank 1
-EDITOR_BUF_SIZE = $8000
+EDITOR_BUF_SIZE = $7FFF         ; one short of 32 K: the last byte of the
+                                ; bank's RAM ($BFFF) is the spare byte after
+                                ; the buffer (work_buf_end, see save_basic)
 MOD_LO_BASE     = $9000
 MOD_LO_SIZE     = $1000
 MOD_HI_BASE     = $A000

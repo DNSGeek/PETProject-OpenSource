@@ -734,7 +734,9 @@ def main():
             assert m.err_msg == err, f"{src!r}: {m.err_msg!r}"
         assert m.output == good, f"{src!r}: the existing output was touched"
     # ...and a clean source still replaces it, includes and all
-    m = assemble("*=$C000\n.include \"I\"\n rts\n".upper(), {"OUT": good, "I": b" LDA #2\r"})
+    m = assemble(
+        '*=$C000\n.include "I"\n rts\n'.upper(), {"OUT": good, "I": b" LDA #2\r"}
+    )
     expect_output(m, bytes.fromhex("00c0 a902 60"), "clean build replaces the file")
     print("ok: a failed assembly leaves the previous output file alone")
 

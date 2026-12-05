@@ -133,10 +133,14 @@ class Editor:
         m, mem = self.mpu, self.mem
         ok = True
         if pc == GETIN:
-            ret = mem[0x100 + ((m.sp + 1) & 0xFF)] | (mem[0x100 + ((m.sp + 2) & 0xFF)] << 8)
+            ret = mem[0x100 + ((m.sp + 1) & 0xFF)] | (
+                mem[0x100 + ((m.sp + 2) & 0xFF)] << 8
+            )
             nxt = ret + 1
             # "jsr GETIN / bne <that jsr>" is a keyboard-buffer flush loop
-            flush = mem[nxt] == 0xD0 and nxt + 2 + ((mem[nxt + 1] ^ 0x80) - 0x80) == ret - 2
+            flush = (
+                mem[nxt] == 0xD0 and nxt + 2 + ((mem[nxt + 1] ^ 0x80) - 0x80) == ret - 2
+            )
             if flush:
                 m.a = 0
             elif self._keys:
@@ -177,6 +181,9 @@ class Editor:
         m.pc = (((hi << 8) | lo) + 1) & 0xFFFF
         return True
 
+    def _note_status(self):
+        self.status_rows.add(screen_text(self.mem[0x400:0x428]).rstrip())
+
     def keys(self, keys, max_steps=400_000_000):
         """Feed keys; return once the editor asks for one more."""
         self._keys = list(keys)
@@ -193,9 +200,6 @@ class Editor:
             else:
                 m.step()
         raise AssertionError(f"runaway at ${m.pc:04x}")
-
-    def _note_status(self):
-        self.status_rows.add(screen_text(self.mem[0x400:0x428]).rstrip())
 
     # ---- document access -------------------------------------------------
     def w16(self, addr):
@@ -250,7 +254,9 @@ def test_oversized_load():
         ed.fname() == b"" and ed.flag("IS_NEW_FILE") and ed.flag("IS_DIRTY"),
         "and what was read is an unnamed, unsaved document",
     )
-    check(ed.text() == big[: WBE - WB] and ed.files["BIG"] == big, "nothing else changed")
+    check(
+        ed.text() == big[: WBE - WB] and ed.files["BIG"] == big, "nothing else changed"
+    )
     # a file that fits exactly is not "too large"
     fits = big[: WBE - WB]
     ed = Editor({"FITS": fits})
@@ -280,7 +286,9 @@ def test_text_or_binary():
     # a load address whose lo byte is printable: the hi byte gives it away
     ed = Editor({"ML2": bytes.fromhex("2008a90160")})
     ed.keys(load_keys(b"ML2"))
-    check(ed.text().startswith(b".ORG $0820\r"), "a binary at $0820 is not taken for text")
+    check(
+        ed.text().startswith(b".ORG $0820\r"), "a binary at $0820 is not taken for text"
+    )
 
 
 def test_large_basic_save():
@@ -298,7 +306,10 @@ def test_large_basic_save():
     check(ed.text() == src and not ed.flag("IS_DIRTY"), "and the text is back, clean")
     ed.keys([0x0E])  # CTRL+N, nothing to confirm
     ed.keys(load_keys(b"PROG"))
-    check(ed.text() == src and ed.flag("IS_BASIC"), "and it loads back to the same listing")
+    check(
+        ed.text() == src and ed.flag("IS_BASIC"),
+        "and it loads back to the same listing",
+    )
 
 
 def test_basic_load_without_moddet():
@@ -320,7 +331,10 @@ def test_disassemble_asks_first():
     ed = Editor()
     ed.set_text(src, basic=False, name=b"SRC")
     ed.keys(pick)
-    check(ed.saw("SAVE BEFORE DISASM (Y/N)?"), "Disassemble asks when there are unsaved changes")
+    check(
+        ed.saw("SAVE BEFORE DISASM (Y/N)?"),
+        "Disassemble asks when there are unsaved changes",
+    )
     ed.keys([KEY_STOP])
     check(ed.text() == src and not ed.loads, "STOP cancels: the document is unchanged")
     ed.keys(pick + [ord("N")])

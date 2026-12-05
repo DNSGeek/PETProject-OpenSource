@@ -396,26 +396,90 @@ main_loop:
     cmp #KEY_CRSR_RT
     bne @try_lt
     jsr move_begin
+    jsr at_line_end                ; C=1: the move leaves this line (or EOF)
+    php
     jsr cursor_right
+    plp
+    bcc @moved_in_line
     jmp @moved
 @try_lt:
     cmp #KEY_CRSR_LT
     bne @try_dn
     jsr move_begin
+    jsr at_line_start              ; C=1: the move leaves this line (or BOF)
+    php
     jsr cursor_left
+    plp
+    bcc @moved_in_line
     jmp @moved
+@moved_in_line:
+    ; The cursor is still on its line: its row and the viewport's top line
+    ; cannot have changed, so only the column is worked out again. The full
+    ; ensure_cursor_visible walks back over every row above the cursor —
+    ; about 30K cycles with the cursor near the bottom of the screen.
+    jsr ensure_cursor_col
+    lda LEFT_COL
+    cmp FP_LEFT_SAVE
+    beq :+
+    jmp @cmoved_full
+:   jsr draw_cursor
+    jmp main_loop
 @try_dn:
+    ; Cursor down / up know which row they end on — the next or the
+    ; previous one — so the row is not worked out again from the top of
+    ; the screen. Off the bottom or the top edge the view moves by exactly
+    ; one line: the rows already on screen are moved (scroll_text_up /
+    ; scroll_text_down) and only the new row is drawn.
     cmp #KEY_CRSR_DN
     bne @try_up
     jsr move_begin
-    jsr cursor_down
-    jmp @moved
+    jsr cursor_down                ; C=1: the cursor is on the next line
+    bcc @moved_in_line             ; last line: it went to the line's end
+    lda CURSOR_ROW
+    cmp #CONTENT_ROWS-1
+    bcs @off_bottom
+    inc CURSOR_ROW
+    bne @moved_in_line             ; (always)
+@off_bottom:
+    ; TOP_LINE := the line after it. Its CR is before the cursor, which
+    ; is a screenful further on, so this cannot run into the gap.
+    ldy #0
+:   lda (TOP_LINE),y
+    inc TOP_LINE
+    bne :+
+    inc TOP_LINE+1
+:   cmp #PET_CR
+    bne :--
+    jsr ensure_cursor_col
+    lda LEFT_COL
+    cmp FP_LEFT_SAVE
+    bne @scrolled_full
+    jsr scroll_text_up
+    jmp @row_and_cursor
 @try_up:
     cmp #KEY_CRSR_UP
     bne @try_return
     jsr move_begin
-    jsr cursor_up
-    jmp @moved
+    jsr cursor_up                  ; C=1: the cursor is on the previous line
+    bcc @moved_in_line             ; first line: it went to the line's start
+    lda CURSOR_ROW
+    beq @off_top
+    dec CURSOR_ROW
+    jmp @moved_in_line
+@off_top:
+    jsr line_start_of_cursor       ; TOP_LINE := the cursor's line
+    lda TXT_PTR
+    sta TOP_LINE
+    lda TXT_PTR+1
+    sta TOP_LINE+1
+    jsr ensure_cursor_col
+    lda LEFT_COL
+    cmp FP_LEFT_SAVE
+    bne @scrolled_full
+    jsr scroll_text_down
+    jmp @row_and_cursor
+@scrolled_full:
+    jmp @cmoved_full
 
     ; ---- Text input ----
 @try_return:
@@ -428,9 +492,15 @@ main_loop:
 @try_del:
     cmp #$14                       ; INST/DEL — backspace
     bne @try_ctrl_l
+    lda LEFT_COL
+    sta FP_LEFT_SAVE
+    jsr at_line_start              ; C=1: deleting a CR joins two lines (or BOF)
+    php
     jsr do_backspace
     lda #$FF
     sta IS_DIRTY
+    plp
+    bcc @edited_in_line            ; same one-row repaint as a printable insert
     jmp @moved_render
 @try_ctrl_l:
     cmp #KEY_CTRL_L                 ; CTRL+L — force full screen redraw
@@ -458,31 +528,24 @@ main_loop:
     bcc @unhandled                 ; $80-$9F: F-keys / control codes
 @insert_ok:
     ; ---- Printable insert fast path ----
-    ; A printable char only changes the current line. Snapshot the viewport
-    ; origin, insert, reposition the cursor, and if the viewport did NOT scroll
-    ; (TOP_LINE and LEFT_COL unchanged) repaint just the cursor's row instead
-    ; of all 24. Falls back to a full redraw when a scroll was triggered.
-    ldx TOP_LINE
-    stx FP_TOP_SAVE
-    ldx TOP_LINE+1
-    stx FP_TOP_SAVE+1
+    ; A printable char only changes the current line, and leaves the cursor
+    ; on it: the row and TOP_LINE stand, so only the column is worked out
+    ; again (ensure_cursor_col). If that did not scroll the window sideways
+    ; (LEFT_COL unchanged), repaint just the cursor's row instead of all 24;
+    ; otherwise fall back to a full redraw. A DEL inside a line ends up here
+    ; too (@edited_in_line).
     ldx LEFT_COL
     stx FP_LEFT_SAVE
     jsr do_insert                  ; A still holds the key
     ldx #$FF
     stx IS_DIRTY
-    jsr ensure_cursor_visible
-    ; Did the viewport scroll? Compare saved origin to current.
-    lda TOP_LINE
-    cmp FP_TOP_SAVE
-    bne @moved_full
-    lda TOP_LINE+1
-    cmp FP_TOP_SAVE+1
-    bne @moved_full
+@edited_in_line:
+    jsr ensure_cursor_col
     lda LEFT_COL
     cmp FP_LEFT_SAVE
     bne @moved_full
     ; No scroll — repaint only the cursor's row.
+@row_and_cursor:
     jsr render_cursor_row
     jsr draw_cursor
     jmp main_loop
@@ -522,8 +585,9 @@ main_loop:
     jmp main_loop
 
 ; Unconditional full-render path for content-changing or always-scrolling keys
-; (RETURN, INST/DEL, page up/down). These don't go through move_begin, so the
-; scroll-detection snapshot isn't valid for them; they always repaint fully.
+; (RETURN, a DEL that joins two lines, page up/down). These don't go through
+; move_begin, so the scroll-detection snapshot isn't valid for them; they
+; always repaint fully.
 @moved_render:
     jsr ensure_cursor_visible
     jsr render_viewport
@@ -859,10 +923,7 @@ save_settings:
 ; ============================================================================
 
 apply_colors:
-    lda SETTING_BORDER
-    sta VIC_BORDER
-    lda SETTING_BG
-    sta VIC_BG
+    jsr apply_vic_colors
     ; Repaint color RAM with SETTING_FG (leaves status row alone).
     ; We write all 1000 bytes; the status row gets overwritten but
     ; render_status repaints it white afterward.
@@ -875,6 +936,14 @@ apply_colors:
     sta COLOR+$300,x
     inx
     bne @color_loop
+    rts
+
+; apply_vic_colors — border and background only. Clobbers A.
+apply_vic_colors:
+    lda SETTING_BORDER
+    sta VIC_BORDER
+    lda SETTING_BG
+    sta VIC_BG
     rts
 
 ; ============================================================================
@@ -1114,16 +1183,25 @@ do_settings_popover:
     cmp #KEY_CRSR_LT
     bne @try_pop_rt
     jsr settings_dec
-    jmp @pop_redraw
+    jmp @pop_changed
 @try_pop_rt:
     cmp #KEY_CRSR_RT
     bne @pop_loop
     jsr settings_inc
-    ; fall through to redraw
+    ; fall through
 
+@pop_changed:
+    ; Live preview of the value that just changed. Border and background
+    ; are VIC registers. Only a new text color needs color RAM repainted —
+    ; doing that on every key (cursor up/down included) made the whole
+    ; screen flash and dropped the syntax colors behind the popover.
+    jsr apply_vic_colors
+    lda SETTINGS_ROW
+    cmp #SET_ROW_FG
+    bne @pop_redraw
+    jsr apply_colors
 @pop_redraw:
-    jsr apply_colors               ; live preview — VIC + color RAM update
-    jsr settings_draw_all          ; redraw popover (apply_colors wiped swatches)
+    jsr settings_draw_all          ; redraw popover (apply_colors wipes swatches)
     jmp @pop_loop
 
 @pop_close:
@@ -1723,22 +1801,43 @@ pop_lbl_blink:
     .byte $03,$15,$12,$13,$0F,$12,$20,$02,$0C,$09,$0E,$0B,$3A,$20, 0  ; "cursor blink: "
 
 
+; Zero page borrowed while a row is drawn (none of it is live across a
+; render: TXT_PTR and CLR_CTMP are scratch pointers, TMP a scratch pair).
+ROW_END = TMP+1                    ; one past the last line column to draw
+RV_SCR  = TXT_PTR                  ; screen row pointer, biased by -LEFT_COL
+RV_CLR  = CLR_CTMP                 ; color row pointer, biased the same way
+.assert <(COLOR - SCREEN) = 0, error, "row blit assumes color RAM is whole pages above screen RAM"
+
 .include "colorize.asm"
+
+; ============================================================================
+; Row rendering
+;
+; A row is drawn in three passes over a flat copy of its line, instead of
+; walking the gap buffer a character at a time through subroutines:
+;   fetch_line     copies the line (gap-aware) into LINE_BUF and leaves
+;                  BUF_PTR on the start of the next line
+;   colorize_line  (colorize.asm) fills COLOR_BUF, one color per column
+;   the blit below writes the visible columns to screen and color RAM
+; That is about 110 cycles per visible character where the old walk spent
+; about 350.
+;
+; Columns past LINE_MAX are not drawn: CURSOR_COL and LEFT_COL are one
+; byte each, so the editor could never show them properly anyway.
+; ============================================================================
+
+LINE_MAX = 255                     ; columns kept per line (see fetch_line)
 
 ; ============================================================================
 ; render_cursor_row — repaint ONLY the row the cursor is on.
 ;
-; Used as a fast path after a printable insert when the viewport did not
-; scroll (TOP_LINE and LEFT_COL unchanged). A printable insert only changes
-; the current line, so repainting all 24 rows — each running the full
-; keyword-matching colorizer — is wasted work. The full render_viewport costs
-; ~220K cycles (~0.2s at 1MHz) per keystroke regardless of cursor position;
-; this repaints a single row for a fraction of that.
+; Used as a fast path after an edit that changes nothing but the cursor's
+; line and does not scroll the viewport (a printable insert, or a DEL that
+; does not join two lines).
 ;
-; Requires CURSOR_ROW (0..23) to be current — caller runs ensure_cursor_visible
-; first. Positions BUF_PTR at the cursor line's start and SCREEN_PTR at the
-; target content row, then renders exactly one row by entering the shared
-; row-render body with the row counter X=1 (rv_next_row's dex/beq returns).
+; Requires CURSOR_ROW (0..23) to be current. Positions BUF_PTR at the cursor
+; line's start and SCREEN_PTR at the target content row, then renders exactly
+; one row by entering the shared row body with the row counter X=1.
 ; ============================================================================
 
 render_cursor_row:
@@ -1761,8 +1860,8 @@ render_cursor_row:
     lda row40_hi,x
     adc #>SCREEN
     sta SCREEN_PTR+1
-    ldx #1                         ; render exactly one row, then rv_next_row rts
-    jmp rv_row_loop
+    ldx #1                         ; render exactly one row
+    bne rv_row_loop                ; (always)
 
 ; ============================================================================
 ; render_viewport — redraw rows 1..24 from TOP_LINE / LEFT_COL
@@ -1783,76 +1882,80 @@ render_viewport:
     ldx #CONTENT_ROWS              ; row counter, counts down
 
 rv_row_loop:
-    txa        ; save row counter on stack
-    pha
-    jsr colorize_row
-    pla
-    tax
-    ; ---- 1. Skip LEFT_COL chars ----
-    lda LEFT_COL
-    beq @done_skip
-    sta TMP
-@skip_loop:
-    jsr at_eof
-    bcs @done_skip
-    ldy #0
-    lda (BUF_PTR),y
-    cmp #PET_CR
-    beq @done_skip
-    jsr advance_buf
-    dec TMP
-    bne @skip_loop
-@done_skip:
+    stx RV_ROWS
+    jsr fetch_line                 ; LINE_BUF / LINE_LEN; BUF_PTR -> next line
 
-    ; ---- 2. Render up to 40 chars ----
-    ldy #0
-@render_loop:
-    cpy #COLS
-    beq @row_done
-    jsr at_eof
-    bcs @pad
-    sty TMP
-    ldy #0
-    lda (BUF_PTR),y
-    ldy TMP
-    cmp #PET_CR
-    beq @pad
-    ; Buffer is plain PETSCII text — render every byte as a literal character.
-    ; (Keywords are not tokenized in the buffer; bytes >= $80 are legitimate
-    ; PETSCII graphics/shifted glyphs, not tokens.)
-@rl_normal:
-    jsr lookup_screen              ; preserves X and Y
-    sta (SCREEN_PTR),y
+    ; ROW_END = one past the last column worth looking at: the end of the
+    ; line or the right edge of the window, whichever comes first.
+    lda LEFT_COL
+    clc
+    adc #COLS
+    bcs @to_line_end               ; window edge past column 255
+    cmp LINE_LEN
+    bcc @have_end
+@to_line_end:
+    lda LINE_LEN
+@have_end:
+    sta ROW_END
+    ldy LEFT_COL
+    cpy ROW_END
+    bcs @pad                       ; the line ends left of the window
+
+    jsr colorize_line              ; COLOR_BUF[0..ROW_END)
+
+    ; ---- Blit columns LEFT_COL..ROW_END-1 ----
+    ; Both row pointers are biased by -LEFT_COL so Y is the line column for
+    ; LINE_BUF, COLOR_BUF and the two (zp),y stores alike. Color RAM is
+    ; $D400 above screen RAM: same low byte.
+    sec
+    lda SCREEN_PTR
+    sbc LEFT_COL
+    sta RV_SCR
+    sta RV_CLR
+    lda SCREEN_PTR+1
+    sbc #0
+    sta RV_SCR+1
+    clc
+    adc #>(COLOR - SCREEN)
+    sta RV_CLR+1
+
+    ldy LEFT_COL
+@blit:
+    ldx LINE_BUF,y
+    lda screen_lookup,x
+    sta (RV_SCR),y
+    lda COLOR_BUF,y
+    sta (RV_CLR),y
     iny
-    jsr advance_buf                ; touches A only — X and Y survive
-    jmp @render_loop
+    cpy ROW_END
+    bne @blit
 
 @pad:
-    ; ---- 3. Pad rest of row with screen-space ----
-    lda #SCR_SPACE
-@pad_loop:
+    ; ---- Pad the rest of the row: spaces in the text color ----
+    ; Y = line column where the text stopped (LEFT_COL if none was drawn).
+    ; Back to window columns and the unbiased pointers: LEFT_COL+39 can
+    ; be past 255.
+    tya
+    sec
+    sbc LEFT_COL
+    tay
     cpy #COLS
-    beq @row_done
+    bcs rv_next_row
+    lda SCREEN_PTR+1
+    clc
+    adc #>(COLOR - SCREEN)
+    sta CLR_PTR+1
+    lda SCREEN_PTR
+    sta CLR_PTR
+    ldx SETTING_FG
+@pad_loop:
+    lda #SCR_SPACE
     sta (SCREEN_PTR),y
+    txa
+    sta (CLR_PTR),y
     iny
-    bne @pad_loop                  ; always taken (Y < 40)
-
-@row_done:
-    ; ---- 4. Walk forward to next CR + 1 ----
-@scan_loop:
-    jsr at_eof
-    bcc @rv_not_eof
-    jmp rv_next_row
-@rv_not_eof:
-    ldy #0
-    lda (BUF_PTR),y
-    cmp #PET_CR
-    beq @past_cr
-    jsr advance_buf
-    jmp @scan_loop
-@past_cr:
-    jsr advance_buf
-                             ; fall through: advance SCREEN_PTR, loop for next row
+    cpy #COLS
+    bne @pad_loop
 
 rv_next_row:
     clc
@@ -1862,34 +1965,166 @@ rv_next_row:
     bcc :+
     inc SCREEN_PTR+1
 :
+    ldx RV_ROWS
     dex
-    beq @done
+    beq :+
     jmp rv_row_loop
-@done:
+:   rts
+
+; ============================================================================
+; scroll_text_up   — move content rows 1..23 up to rows 0..22
+; scroll_text_down — move content rows 0..22 down to rows 1..23
+; Screen and color RAM both. The row that is left stale (the last one going
+; up, the first going down) is the caller's to draw. A line scrolled in by
+; the cursor keys costs this copy and one row, about 35K cycles, instead
+; of a full redraw.
+; Clobbers A, X.
+; ============================================================================
+
+SCROLL_BYTES = (CONTENT_ROWS - 1) * COLS      ; 920: three pages and a bit
+
+scroll_text_up:
+    ; Ascending, a page at a time: the text moves down in memory, so each
+    ; byte is read before the copy reaches it.
+    .repeat 3, P
+    ldx #0
+:   lda CONTENT_TOP + COLS + P * 256,x
+    sta CONTENT_TOP + P * 256,x
+    lda CONTENT_TOP + COLS + (COLOR - SCREEN) + P * 256,x
+    sta CONTENT_TOP + (COLOR - SCREEN) + P * 256,x
+    inx
+    bne :-
+    .endrepeat
+:   lda CONTENT_TOP + COLS + 768,x
+    sta CONTENT_TOP + 768,x
+    lda CONTENT_TOP + COLS + (COLOR - SCREEN) + 768,x
+    sta CONTENT_TOP + (COLOR - SCREEN) + 768,x
+    inx
+    cpx #<(SCROLL_BYTES - 768)
+    bne :-
     rts
 
+scroll_text_down:
+    ; Descending, from the last byte: the text moves up in memory.
+    ldx #<(SCROLL_BYTES - 768)
+:   lda CONTENT_TOP + 768 - 1,x
+    sta CONTENT_TOP + COLS + 768 - 1,x
+    lda CONTENT_TOP + (COLOR - SCREEN) + 768 - 1,x
+    sta CONTENT_TOP + COLS + (COLOR - SCREEN) + 768 - 1,x
+    dex
+    bne :-
+    .repeat 3, P
+:   dex                            ; X = $FF .. $00
+    lda CONTENT_TOP + (2 - P) * 256,x
+    sta CONTENT_TOP + COLS + (2 - P) * 256,x
+    lda CONTENT_TOP + (COLOR - SCREEN) + (2 - P) * 256,x
+    sta CONTENT_TOP + COLS + (COLOR - SCREEN) + (2 - P) * 256,x
+    txa
+    bne :-
+    .endrepeat
+    rts
+.assert SCROLL_BYTES > 768 && SCROLL_BYTES <= 1024, error, "scroll_text_*: sized for a 23-row move"
+
 ; ============================================================================
-; advance_buf — BUF_PTR++; if it lands on GAP_START, jump to GAP_END.
-; Preserves X and Y.
+; fetch_line — copy the line at BUF_PTR into LINE_BUF.
+;
+; In:  BUF_PTR = first byte of a line, already warped past the gap
+;      (= work_buf_end when there is no line: the rows below the text).
+; Out: LINE_BUF[0..LINE_LEN) = the line without its CR, at most LINE_MAX
+;      bytes of it; LINE_BUF[LINE_LEN] = 0 (matches no keyword, so the
+;      colorizer's lookahead stops there).
+;      BUF_PTR = first byte of the next line, warped, or work_buf_end.
+;
+; The text is taken a run at a time — up to the gap, then from the gap's
+; end to the end of the buffer — so the inner loop is a plain indexed copy
+; with no gap or end-of-buffer test per character.
+; Clobbers A, X, Y, TMP.
 ; ============================================================================
 
-advance_buf:
-    inc BUF_PTR
-    bne @check_gap
-    inc BUF_PTR+1
-@check_gap:
-    lda BUF_PTR
-    cmp GAP_START
-    bne @done
-    lda BUF_PTR+1
-    cmp GAP_START+1
-    bne @done
-    lda GAP_END
+FL_N = TMP                         ; bytes to take from the current run
+
+fetch_line:
+    ldx #0                         ; X = bytes stored
+@run:
+    ; Length of the run that starts at BUF_PTR: up to the gap if BUF_PTR
+    ; is below it, else up to the end of the buffer.
+    sec
+    lda GAP_START
+    sbc BUF_PTR
+    sta FL_N
+    lda GAP_START+1
+    sbc BUF_PTR+1
+    bcc @after_gap                 ; BUF_PTR is above GAP_START
+    bne @long_run
+    ldy FL_N
+    bne @have_n
+    ; BUF_PTR = GAP_START: only when the gap is empty (buf_ptr_warp moved
+    ; us otherwise), and then the text simply continues.
+@after_gap:
+    sec
+    lda #<work_buf_end
+    sbc BUF_PTR
+    sta FL_N
+    lda #>work_buf_end
+    sbc BUF_PTR+1
+    bne @long_run
+    ldy FL_N
+    bne @have_n
+    beq @done                      ; (always) nothing left: end of text
+@long_run:
+    ldy #255                       ; 256 or more: take 255, come round again
+    sty FL_N
+@have_n:
+    cpx #LINE_MAX
+    beq @skip_run                  ; line buffer full: just look for the CR
+    ; Never store past LINE_MAX: take at most the room that is left.
+    txa
+    eor #$FF                       ; 255 - X = LINE_MAX - X
+    cmp FL_N
+    bcs :+
+    sta FL_N
+:   ldy #0
+@copy:
+    lda (BUF_PTR),y
+    cmp #PET_CR
+    beq @cr
+    sta LINE_BUF,x
+    inx
+    iny
+    cpy FL_N
+    bne @copy
+    beq @advance                   ; (always) run used up, no CR yet
+
+@skip_run:
+    ldy #0
+@skip:
+    lda (BUF_PTR),y
+    cmp #PET_CR
+    beq @cr
+    iny
+    cpy FL_N
+    bne @skip
+
+@advance:
+    clc                            ; BUF_PTR += Y
+    jsr @add_y
+    jmp @run
+@cr:
+    sec                            ; BUF_PTR += Y + 1: past the CR
+    jsr @add_y
+@done:
+    stx LINE_LEN
+    lda #0
+    sta LINE_BUF,x
+    rts
+
+@add_y:
+    tya
+    adc BUF_PTR
     sta BUF_PTR
-    lda GAP_END+1
-    sta BUF_PTR+1
-@done:
-    rts
+    bcc :+
+    inc BUF_PTR+1
+:   ; fall through: a run that ends at the gap continues beyond it
 
 buf_ptr_warp:
     lda BUF_PTR
@@ -1902,19 +2137,6 @@ buf_ptr_warp:
     sta BUF_PTR
     lda GAP_END+1
     sta BUF_PTR+1
-@done:
-    rts
-
-; ============================================================================
-; at_eof — C=1 if BUF_PTR >= work_buf_end. Preserves X, Y. Trashes A.
-; ============================================================================
-
-at_eof:
-    lda BUF_PTR+1
-    cmp #>work_buf_end
-    bne @done               ; hi bytes differ — carry set correctly
-    lda BUF_PTR
-    cmp #<work_buf_end      ; hi equal — compare lo bytes
 @done:
     rts
 
@@ -2095,6 +2317,7 @@ line_start_of_cursor:
 ; cursor_down — move cursor to the same column on the next line.
 ; ============================================================================
 cursor_down:
+    ldx #0                         ; X = 1 once the cursor is on the next line
     jsr get_col
     sta COL_SAVE
 @skip_rest:                        ; walk forward to CR or EOD
@@ -2112,6 +2335,7 @@ cursor_down:
     jmp @skip_rest
 @found_cr:
     jsr cursor_right               ; step past the CR onto next line
+    inx
     lda COL_SAVE
     beq @done
 @advance:                          ; move right COL_SAVE chars on new line
@@ -2129,12 +2353,16 @@ cursor_down:
     dec COL_SAVE
     bne @advance
 @done:
+    cpx #1                         ; C=1: moved to the next line
     rts
 
 ; ============================================================================
 ; cursor_up — move cursor to the same column on the previous line.
+; C=1 if it is now on that line; C=0 if there was none (the cursor went to
+; the start of the first line instead).
 ; ============================================================================
 cursor_up:
+    ldx #0                         ; X = 1 once the cursor is on the previous line
     jsr get_col
     sta COL_SAVE
 @find_cur_start:                   ; walk left to start of current line
@@ -2160,6 +2388,7 @@ cursor_up:
     jmp @find_cur_start
 @at_cur_start:
     jsr cursor_left                ; cross the CR into the previous line
+    inx
 @find_prev_start:                  ; walk left to start of previous line
     lda GAP_START
     cmp #<work_buf
@@ -2199,6 +2428,7 @@ cursor_up:
     dec COL_SAVE
     bne @advance_prev
 @done:
+    cpx #1                         ; C=1: moved to the previous line
     rts
 
 ; ============================================================================
@@ -2305,9 +2535,7 @@ ensure_cursor_visible:
     bcs @cursor_below              ; past last visible row — re-anchor down
     jmp @cr_back
 @row_done:
-    jsr get_col                    ; bounded: walks back to nearest CR only
-    sta CURSOR_COL
-    jmp @apply_hscroll
+    jmp ensure_cursor_col          ; tail call: column and sideways scroll
 
 @cursor_above:
     ; Re-anchor TOP_LINE to start of cursor's line, then redo.
@@ -2322,26 +2550,103 @@ ensure_cursor_visible:
     lda #CONTENT_ROWS-1     ; scroll just far enough: cursor on the last row
     jmp anchor_cursor_row
 
-@apply_hscroll:
-    lda CURSOR_COL
+; ============================================================================
+; ensure_cursor_col — the column half of ensure_cursor_visible: CURSOR_COL
+; from the gap, and LEFT_COL moved if the cursor is outside the window.
+;
+; On its own this is enough after anything that keeps the cursor on its
+; line and adds or removes no CR — a printable insert, a DEL inside a line,
+; cursor left/right within a line: CURSOR_ROW and TOP_LINE cannot have
+; changed. The caller compares LEFT_COL with its old value to see whether
+; the window scrolled.
+;
+; The window scrolls sideways HSCROLL_STEP columns at a time, not one: every
+; change of LEFT_COL repaints the whole screen, so stepping by one made
+; each key typed past the right edge cost a full redraw.
+; Clobbers A, Y, TXT_PTR, TMP.
+; ============================================================================
+HSCROLL_STEP = 8
+
+ensure_cursor_col:
+    jsr get_col                    ; bounded: walks back to nearest CR only
+    sta CURSOR_COL
     cmp LEFT_COL
     bcs @check_right
+    ; Left of the window. Show the line from its start if the cursor is
+    ; then on screen; otherwise put the cursor HSCROLL_STEP-1 columns in
+    ; from the left edge.
+    cmp #COLS
+    bcc @from_start
+    sbc #(HSCROLL_STEP - 1)        ; C=1; no borrow, A >= COLS
+    bcs @set_left                  ; (always)
+@from_start:
+    lda #0
+@set_left:
     sta LEFT_COL
+    jmp @to_visual
 @check_right:
     lda LEFT_COL
     clc
     adc #(COLS - 1)
+    bcs @to_visual                 ; window reaches past column 255
     cmp CURSOR_COL
     bcs @to_visual
+    ; Right of the window: put the cursor HSCROLL_STEP-1 columns in from
+    ; the right edge.
     lda CURSOR_COL
     sec
-    sbc #(COLS - 1)
+    sbc #(COLS - HSCROLL_STEP)
     sta LEFT_COL
 @to_visual:
     lda CURSOR_COL
     sec
     sbc LEFT_COL
     sta CURSOR_COL
+    rts
+
+; ============================================================================
+; at_line_start — C=1 if the cursor is at the start of its line: at the
+;                 start of the document, or just after a CR.
+; at_line_end   — C=1 if the cursor is at the end of its line: on a CR, or
+;                 at the end of the document.
+; So C=0 means a DEL / cursor-left (at_line_start) or a cursor-right
+; (at_line_end) stays inside the line. Clobbers A, Y, TXT_PTR.
+; ============================================================================
+at_line_start:
+    lda GAP_START
+    cmp #<work_buf
+    bne :+
+    lda GAP_START+1
+    cmp #>work_buf
+    beq @yes                       ; (C=1 from the equal compare)
+:   lda GAP_START
+    sec
+    sbc #1
+    sta TXT_PTR
+    lda GAP_START+1
+    sbc #0
+    sta TXT_PTR+1
+    ldy #0
+    lda (TXT_PTR),y
+    cmp #PET_CR
+    beq @yes
+    clc
+@yes:
+    rts
+
+at_line_end:
+    lda GAP_END
+    cmp #<work_buf_end
+    bne :+
+    lda GAP_END+1
+    cmp #>work_buf_end
+    beq @yes
+:   ldy #0
+    lda (GAP_END),y
+    cmp #PET_CR
+    beq @yes
+    clc
+@yes:
     rts
 
 ; ============================================================================
@@ -3387,7 +3692,12 @@ IS_NEW_FILE:     .res 1   ; $FF = new unsaved file
 IS_DIRTY:        .res 1   ; $FF = buffer modified since last save/load
 FP_TOP_SAVE:     .res 2     ; saved TOP_LINE for fast-path scroll detection
 FP_LEFT_SAVE:    .res 1     ; saved LEFT_COL for fast-path scroll detection
-COL_PEEK:        .res 9     ; gap-aware lookahead buffer for col_match_kw (longest kw = 8)
+
+; ---- Row rendering (fetch_line / colorize_line / rv_row_loop) ----
+LINE_BUF:        .res 256   ; the line being drawn, + a 0 terminator
+COLOR_BUF:       .res 256   ; its colors, one per column
+LINE_LEN:        .res 1     ; bytes in LINE_BUF (0..LINE_MAX)
+RV_ROWS:         .res 1     ; rows left to draw
 
 ; ---- Auto-line-numbering scratch (insert_return) ----
 AN_CUR:          .res 2     ; current line number N (then computed next number)

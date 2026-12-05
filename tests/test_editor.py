@@ -22,6 +22,10 @@ And behaviour around them: the cursor staying put across a save, what the
 filename prompt accepts, and the disk utility's free-block count and SEQ
 files.
 
+And the screen: syntax colours, the one-row and cursor-only repaints
+against a full redraw, sideways scrolling in steps, the settings popover
+leaving the text's colours alone, and cycle budgets for the common keys.
+
 Usage:
     bash make_petproject.sh      # produces build/*.prg
     python3 tests/test_editor.py
@@ -29,6 +33,7 @@ Usage:
 Requires: pip install py65
 """
 
+import random
 import re
 import sys
 from pathlib import Path
@@ -43,7 +48,8 @@ CHKIN, CHKOUT, CLRCHN = 0xFFC6, 0xFFC9, 0xFFCC
 CHRIN, CHROUT, READST, GETIN, LOAD = 0xFFCF, 0xFFD2, 0xFFB7, 0xFFE4, 0xFFD5
 
 KEY_STOP, KEY_RETURN, KEY_DOWN, KEY_UP = 0x03, 0x0D, 0x11, 0x91
-KEY_F1, KEY_F3, KEY_F5, KEY_F8 = 0x85, 0x86, 0x87, 0x8C
+KEY_LEFT, KEY_RIGHT, KEY_DEL, KEY_REDRAW = 0x9D, 0x1D, 0x14, 0x0C
+KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F8 = 0x85, 0x89, 0x86, 0x8A, 0x87, 0x8C
 
 MODULES = ("MODTOK", "MODDET", "MODDIS", "MODDSK")
 
@@ -77,6 +83,7 @@ class Editor:
         for name in modules:
             self.files[name] = (BUILD / f"{name.lower()}.prg").read_bytes()
         self.loads = []  # names passed to Kernal LOAD (module loads)
+        self.fail_after = None  # a write fails once a file holds this many bytes
         self.status_rows = set()  # every distinct status-row text seen
         self.st = 0
         self.lfs = (0, 0, 0)
@@ -175,7 +182,10 @@ class Editor:
             m.a = self._chrin()
         elif pc == CHROUT:
             if self.cout is not None:
-                self.chan[self.cout]["data"].append(m.a)
+                data = self.chan[self.cout]["data"]
+                data.append(m.a)
+                if self.fail_after is not None and len(data) >= self.fail_after:
+                    self.st = 0x83
         elif pc == READST:
             m.a = self.st
             m.p = (m.p & ~0x82) | (0x02 if m.a == 0 else 0) | (m.a & 0x80)
@@ -228,6 +238,51 @@ class Editor:
         mem[SYM["FNAME_BUF"] : SYM["FNAME_BUF"] + len(name)] = list(name)
         mem[SYM["FNAME_LEN"]] = len(name)
         self.keys([0x0C])  # CTRL+L: redraw, resync the viewport
+
+    def place(self, text, cur, basic, name=b"DOC", dirty=False):
+        """A document with the cursor at offset cur, on screen."""
+        self.set_text(text, basic, name, dirty)
+        mem = self.mem
+        ge = WBE - (len(text) - cur)
+        mem[ge:WBE] = list(text[cur:])
+        for sym, val in (("GAP_START", WB + cur), ("GAP_END", ge), ("TOP_LINE", WB)):
+            mem[SYM[sym]], mem[SYM[sym] + 1] = val & 0xFF, val >> 8
+        mem[SYM["LEFT_COL"]] = mem[SYM["CURSOR_ROW"]] = 0
+        self.call("ensure_cursor_visible")
+        self.keys([KEY_REDRAW])
+
+    def call(self, routine):
+        """Run one of the editor's subroutines to its RTS."""
+        m, pc = self.mpu, self.mpu.pc
+        for b in (0xFF, 0xEF):  # return to $FFF0
+            self.mem[0x100 + m.sp] = b
+            m.sp = (m.sp - 1) & 0xFF
+        m.pc = SYM[routine]
+        for _ in range(5_000_000):
+            if m.pc == 0xFFF0:
+                m.pc = pc
+                return
+            m.step()
+        raise AssertionError(f"{routine} did not return")
+
+    def cycles(self, keys):
+        before = self.mpu.processorCycles
+        self.keys(keys)
+        return self.mpu.processorCycles - before
+
+    def screen(self):
+        """The 24 text rows: screen codes and colours."""
+        return bytes(self.mem[0x428:0x7E8]), bytes(
+            b & 15 for b in self.mem[0xD828:0xDBE8]
+        )
+
+    def view(self):
+        return tuple(self.flag(n) for n in ("LEFT_COL", "CURSOR_ROW", "CURSOR_COL")) + (
+            self.w16(SYM["TOP_LINE"]),
+        )
+
+    def gap(self):
+        return self.w16(SYM["GAP_START"]), self.w16(SYM["GAP_END"])
 
     def flag(self, name):
         return self.mem[SYM[name]]
@@ -448,6 +503,192 @@ def test_disk_utility():
     )
 
 
+# ---- the screen ------------------------------------------------------------
+
+FG = 0x0E  # DEFAULT_FG_COLOR
+BASIC_DOC = b"".join(
+    b'%d PRINT"HELLO";A$:GOSUB 1000:X=X+1\r' % (i * 10) for i in range(1, 61)
+)
+ASM_DOC = b"".join(
+    b"LOOP%d:  LDA TABLE,X   ; NEXT BYTE\r        STA $D020\r" % i for i in range(40)
+)
+
+
+def row_of(ed, n):
+    chars, colors = ed.screen()
+    return screen_text(chars[n * 40 : n * 40 + 40]), list(colors[n * 40 : n * 40 + 40])
+
+
+def test_syntax_colors():
+    ed = Editor()
+    ed.place(b'10 PRINT"HI";A:GOTO 10:REM X+1\r20 PRINTER=TO+FORK\r', 0, basic=True)
+    text, colors = row_of(ed, 0)
+    want = [7] * 2 + [FG] + [3] * 5 + [5] * 4 + [FG] * 3 + [3] * 4 + [FG] * 4 + [3] * 3
+    check(
+        text.rstrip() == '10 PRINT"HI";A:GOTO 10:REM X+1'
+        and colors == want + [11] * 4 + [FG] * 10,
+        "BASIC: line number, keywords, string, REM",
+    )
+    _, colors = row_of(ed, 1)
+    # PRINTER and FORK are names; TO and + are a keyword and an operator
+    check(
+        colors[:20] == [7] * 2 + [FG] * 8 + [3] * 4 + [FG] * 4 + [FG] * 2,
+        "BASIC: a keyword inside a longer word is not coloured",
+    )
+    ed.place(b'LOOP:  LDA #"A" ; C\r.BYTE 1\r* = $C000\r', 0, basic=False)
+    _, colors = row_of(ed, 0)
+    want = [3] * 5 + [FG] * 2 + [7] * 3 + [FG] * 2 + [5] * 3 + [FG] + [15] * 3
+    check(colors[:19] == want, "assembly: label, mnemonic, string, comment")
+    check(
+        row_of(ed, 1)[1][:7] == [8] * 5 + [FG] * 2 and row_of(ed, 2)[1][0] == 8,
+        "assembly: directives",
+    )
+    # the window scrolled sideways: colours still follow the text
+    line = b"10 REM" + b" " * 40 + b'X\r20 A=1:PRINT"' + b"Z" * 50 + b'":GOTO 20\r'
+    ed.place(line, len(line) - 1, basic=True)
+    left = ed.flag("LEFT_COL")
+    text, colors = row_of(ed, 1)
+    logical = b'20 A=1:PRINT"' + b"Z" * 50 + b'":GOTO 20'
+    want = [7] * 2 + [FG] * 2 + [3] + [FG] * 2 + [3] * 5 + [5] * 52 + [FG] + [3] * 4
+    want = (want + [FG] * 3 + [FG] * 40)[left : left + 40]
+    check(
+        left > 0
+        and text.rstrip() == logical.decode()[left : left + 40].rstrip()
+        and colors == want,
+        "a line scrolled sideways shows the right columns in the right colours",
+    )
+    check(
+        row_of(ed, 0)[1] == ([11] * 40)[: 47 - left] + [FG] * (left - 7), "and its REM"
+    )
+
+
+def edit_session(ed, seed, steps):
+    """Random editing; after every key the screen must be what a full
+    redraw gives, and the cursor state what a full recompute gives."""
+    r = random.Random(seed)
+    moves = [KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN]
+    for n in range(steps):
+        c = r.random()
+        if c < 0.45:
+            key = r.choice(b'AX1 "=:;PRINT')
+        elif c < 0.60:
+            key = KEY_DEL
+        elif c < 0.66:
+            key = KEY_RETURN
+        elif c < 0.70:
+            key = r.choice([KEY_F2, KEY_F4])
+        else:
+            key = r.choice(moves)
+        ed.keys([key] * r.choice([1, 1, 1, 3, 9]))
+        shown, state = ed.screen(), ed.view()
+        left, row, col, top = state
+        at = ed.gap()[0] - WB
+        before = ed.text()[:at]
+        line_col = at - (before.rfind(b"\r") + 1)
+        line_row = before.count(b"\r") - ed.text()[: top - WB].count(b"\r")
+        where = f"seed {seed} step {n} key ${key:02x}"
+        assert col < 40 and left + col == line_col, f"{where}: column {state}"
+        assert row < 24 and row == line_row, f"{where}: row {state}"
+        ed.keys([KEY_REDRAW])
+        assert ed.screen() == shown, f"seed {seed} step {n} key ${key:02x}: screen"
+        ed.call("ensure_cursor_visible")
+        assert ed.view() == state, f"seed {seed} step {n} key ${key:02x}: cursor"
+
+
+def test_partial_repaints():
+    # Typing, DEL and cursor moves inside a line repaint one row, or none,
+    # and work out only the cursor's column. Whatever they leave on screen
+    # has to be exactly what redrawing everything would.
+    ed = Editor()
+    ed.place(BASIC_DOC, BASIC_DOC.index(b"\r", len(BASIC_DOC) // 2), basic=True)
+    edit_session(ed, 1, 60)
+    ed.place(ASM_DOC, 5, basic=False)
+    edit_session(ed, 2, 60)
+    ed.place(b"", 0, basic=True)
+    edit_session(ed, 3, 40)
+    print("ok: one-row and cursor-only repaints match a full redraw (3 sessions)")
+    # Cursor down past the bottom row and back up past the top one: the
+    # rows on screen are moved and one new row drawn, a line at a time.
+    ed.place(ASM_DOC, 0, basic=False)
+    first = ed.screen()
+    for key in (KEY_DOWN, KEY_UP):
+        for _ in range(45):
+            ed.keys([key])
+            shown = ed.screen()
+            ed.keys([KEY_REDRAW])
+            assert ed.screen() == shown, "scrolled screen differs from a redraw"
+    check(
+        ed.screen() == first and ed.view() == (0, 0, 0, WB),
+        "scrolling a line at a time, down 45 lines and back, redraws nothing wrongly",
+    )
+
+
+def test_sideways_scroll():
+    ed = Editor()
+    ed.place(b"; " + b"A" * 36 + b"\r; SHORT\r", 38, basic=False)
+    lefts = []
+    for _ in range(20):
+        ed.keys([ord("B")])
+        lefts.append(ed.flag("LEFT_COL"))
+    check(
+        lefts == [0] + [8] * 8 + [16] * 8 + [24] * 3,
+        "typing past the right edge scrolls 8 columns at a time",
+    )
+    ed.keys([KEY_DEL] * 10)
+    check(ed.flag("LEFT_COL") == 24, "deleting back inside the window does not scroll")
+    ed.keys([KEY_LEFT] * 30)  # column 48 -> 18
+    check(ed.flag("LEFT_COL") == 0, "moving left to where column 0 can show goes there")
+    ed.keys([KEY_RIGHT] * 30 + [KEY_DOWN])
+    check(
+        ed.flag("LEFT_COL") == 0 and ed.flag("CURSOR_COL") == 7,
+        "and a short line is shown from its start",
+    )
+
+
+def test_settings_popover():
+    ed = Editor()
+    ed.place(BASIC_DOC, 0, basic=True)
+    before = ed.screen()
+    ed.keys([KEY_F1, KEY_DOWN, KEY_DOWN, KEY_UP])
+    below = slice(14 * 40, 24 * 40)  # rows under the popover
+    check(
+        ed.screen()[1][below] == before[1][below],
+        "moving through the settings leaves the text's colours alone",
+    )
+    ed.keys([KEY_DOWN, KEY_RIGHT])  # row 2: background
+    check(
+        ed.mem[0xD021] & 15 == 1 and ed.screen()[1][below] == before[1][below],
+        "a new background colour shows at once, still without a repaint",
+    )
+    ed.keys([KEY_LEFT, KEY_STOP])
+    check(ed.screen() == before, "and closing the popover puts the screen back")
+
+
+def test_speed():
+    # Cycle budgets (1 MHz: 1000 cycles = 1 ms), roughly twice what each
+    # costs now and a fraction of what it used to (typing 45K, DEL 360K,
+    # cursor left 29K, cursor up 39K, scrolling a line 420K, a key past
+    # column 39 330K, a full redraw 340K).
+    ed = Editor()
+    ed.place(BASIC_DOC, BASIC_DOC.index(b"\r", len(BASIC_DOC) // 2), basic=True)
+    costs = {
+        "type a character": (ed.cycles([ord("A")]), 18_000),
+        "DEL": (ed.cycles([KEY_DEL]), 18_000),
+        "cursor left": (ed.cycles([KEY_LEFT]), 5_000),
+        "cursor up": (ed.cycles([KEY_UP]), 25_000),
+        "full redraw": (ed.cycles([KEY_REDRAW]), 180_000),
+    }
+    ed.keys([KEY_DOWN] * 30)  # the cursor is on the bottom row now
+    costs["scrolling one line"] = (ed.cycles([KEY_DOWN]), 60_000)
+    ed.keys([KEY_RIGHT] + [ord("B")] * 12)
+    costs["a key past column 39"] = (ed.cycles([ord("C")] * 16) // 16, 45_000)
+    for what, (cost, budget) in costs.items():
+        assert cost < budget, f"{what}: {cost} cycles, budget {budget}"
+    print(
+        "ok: typing, DEL, cursor, scrolling and redraw are inside their cycle budgets"
+    )
+
+
 def main():
     for name in ("editor",) + tuple(m.lower() for m in MODULES):
         if not (BUILD / f"{name}.prg").exists():
@@ -460,6 +701,11 @@ def main():
     test_save_keeps_cursor()
     test_filename_prompt()
     test_disk_utility()
+    test_syntax_colors()
+    test_partial_repaints()
+    test_sideways_scroll()
+    test_settings_popover()
+    test_speed()
     print("\nall editor tests passed")
 
 

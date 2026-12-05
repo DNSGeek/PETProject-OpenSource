@@ -1,26 +1,31 @@
 ; ============================================================================
-; colorize.asm — Syntax colorizer for PETProject v0.1
+; colorize.asm — Syntax colorizer for PETProject
 ;
-; Drop-in .include for editor.asm. Provides colorize_row, called once per
-; content row from render_viewport before the LEFT_COL skip loop.
+; .include'd by editor.asm. Provides colorize_line, called once per row by
+; the row renderer (rv_row_loop) between fetch_line and the blit.
 ;
 ; ── Design ──────────────────────────────────────────────────────────────────
 ;
-; colorize_row walks the gap buffer from the *logical start of the line*
-; (the position BUF_PTR holds before render_viewport's LEFT_COL skip).
-; It tracks syntax state and writes one color byte per visible column
-; directly to color RAM. BUF_PTR is saved/restored on the stack, so
-; render_viewport's own walk is completely unaffected.
+; colorize_line works on the flat copy of the line that fetch_line left in
+; LINE_BUF, and writes one color per line column into COLOR_BUF. It never
+; touches the gap buffer or color RAM: the renderer copies the visible
+; columns of COLOR_BUF to color RAM together with the characters.
 ;
-; Color RAM address = SCREEN_PTR + $D400 (always valid for $0401..$07FF).
+; The line is always parsed from its first column, including the part
+; scrolled off to the left, because the syntax state depends on it. It
+; stops at ROW_END: the end of the line or the right edge of the window.
+; Keyword lookahead reads LINE_BUF directly; the 0 that fetch_line puts
+; after the text matches no keyword, so a compare cannot run off the line.
 ;
-; ── Syntax states (held in X register throughout the main loop) ──────────────
+; ── Syntax states ───────────────────────────────────────────────────────────
 ;
-;   STATE_LINENUM  consuming leading decimal digits (the BASIC line number)
-;   STATE_SPACE    space(s) between line number and first token
-;   STATE_NORMAL   scanning for keywords, quotes, and literals
-;   STATE_STRING   inside a double-quoted string
-;   STATE_REM      past a REM — everything until CR is a comment
+; The state is the position in the code: each state is a loop of its own
+; that falls or jumps into the next one.
+;
+;   BASIC:     line number digits, spaces, then "normal" (keywords,
+;              operators, literals), with a string loop and a REM loop
+;   Assembly:  start of line, label, mnemonic / directive, operand,
+;              string, comment
 ;
 ; ── Color scheme (C64 color indices) ────────────────────────────────────────
 ;
@@ -30,65 +35,33 @@
 ;   REM comments  COL_REM      dark gray (11)
 ;   Everything else            SETTING_FG (user's text color)
 ;
-;   Plain text files (IS_BASIC = 0): uniform SETTING_FG, cheap early-out.
+;   Assembly: labels cyan (3), mnemonics yellow (7), directives orange (8),
+;   comments light gray (15), strings green (5).
 ;
-; ── ZP requirements (add ONLY these 5 bytes to .zeropage in editor.asm) ──────
+; ── Zero page ───────────────────────────────────────────────────────────────
 ;
-;   CLR_PTR:   .res 2   color RAM row pointer
-;   CLR_CTMP:  .res 2   colortab walk pointer (col_try_keyword internal)
-;   CLR_KWLEN: .res 1   keyword length from col_try_keyword; bit 7 = was REM
+;   Y            line column, throughout
+;   ROW_END      (editor.asm) one past the last column to color
+;   CLR_KWLEN    keyword length from col_match_kw / the mnemonic color
+;   CLR_CTMP     keyword table pointer (col_match_kw)
+;   TXT_PTR      LINE_BUF + column of the word being matched (col_match_kw)
 ;
-;   Aliases to existing ZP (no new bytes needed):
-;     CLR_LCOL  →  COL_SAVE   (logical column counter; COL_SAVE not live
-;                               during render_viewport, safe to alias)
-;     CLR_SCOL  →  TMP        (screen column write cursor; TMP not live
-;                               during colorize_row, safe to alias)
-;     CLR_TMP   →  TMP+1      (scratch byte; same reasoning)
-;
-;   BUF_PTR save/restore: done on the hardware stack (two PHA/PLA pairs),
-;   not in ZP — saves 2 bytes vs a dedicated CLR_BPTR pair.
-;
-;   Syntax state: held in the X register throughout the main loop.
-;   col_try_keyword clobbers X internally; the caller reloads X explicitly
-;   after each call (state is always known at those call sites anyway).
-;
-;   Total new ZP bytes: 5  (down from an earlier draft's 12)
-;
-; ── Integration (one line change to render_viewport) ────────────────────────
-;
-;   @row_loop:
-;       jsr colorize_row    ; ← add ONLY this line before the skip loop
-;       ; ---- 1. Skip LEFT_COL chars ----
-;       lda LEFT_COL
-;       ...
-;
-;   colorize_row owns color RAM for content rows 1..24.
-;   Row 0 (status bar) remains owned by render_status — no change there.
-;
-;   apply_colors floods ALL of color RAM with SETTING_FG. That's fine on
-;   startup/settings-change, but render_viewport calls colorize_row on every
-;   keypress immediately after, so the content rows are repainted correctly
-;   before the user sees them. No visible artifact.
+;   Aliases to editor zero page that is not live while a row is drawn:
+;     CLR_TMP      →  TMP        candidate index in col_match_kw
+;     CLR_Y        →  COL_SAVE   column saved across col_match_kw
+;     CLR_PREVLET  →  SAVED_X    1 = the previous char was a letter
 ;
 ; ============================================================================
 
 ; ── Aliases to existing ZP variables ────────────────────────────────────────
 ; These reuse bytes already declared in editor.asm — no new .res needed.
 
-CLR_LCOL    = COL_SAVE      ; logical column (0 = first char of line)
-CLR_SCOL    = TMP           ; screen columns written so far (0..COLS)
-CLR_TMP     = TMP+1         ; scratch byte
-
-; ── Colorizer-owned storage ──────────────────────────────────────────────────
-; CLR_PREVLET is declared HERE, in the same file as its only uses, so it can
-; never drift out of sync with the colorizer (it must always travel with this
-; file). It is the word-start flag for the keyword-scan optimization: 1 means
-; the previous character was a keyword letter, so the current letter is mid-word
-; and cannot begin a keyword — letting us skip the table scan for it.
-.pushseg
-.bss
-CLR_PREVLET: .res 1
-.popseg
+CLR_TMP     = TMP           ; col_match_kw: index of the candidate being tried
+CLR_Y       = COL_SAVE      ; col_match_kw: the caller's line column
+; Word-start flag for the keyword scan: 1 means the previous character was
+; a letter, so the current letter is mid-word and cannot begin a keyword —
+; letting us skip the table scan for it.
+CLR_PREVLET = SAVED_X
 
 ; ── Color constants (adjust to taste) ───────────────────────────────────────
 
@@ -140,6 +113,9 @@ KW_N .set 0
 .macro KW str
     .ident(.sprintf("kw_off_%d", KW_N)) = * - kw_strtab
     .ident(.sprintf("kw_ch0_%d", KW_N)) = .strat(str, 0)
+    .if .strlen(str) > 1
+        .ident(.sprintf("kw_ch1_%d", KW_N)) = .strat(str, 1)
+    .endif
     .byte str
     KW_N .set KW_N + 1
 .endmacro
@@ -340,15 +316,12 @@ kw_len_tab:
 ; could have matched, in the same order: the first full match is the same.
 ;   kw_cand_tok:  bits 0-6 = token - $80, bit 7 = bit 8 of the kw_strtab offset
 ;   kw_cand_off:  low byte of the kw_strtab offset
-; One sentinel follows the last group: an entry whose first char is not a
-; letter, so a group always ends at an entry with a different first char.
 ; kw_let_start: per letter, index of its first candidate; $FF = no keyword.
+; kw_cand_ch1 (below) marks the last candidate of each group.
 ; ============================================================================
 KW_COUNT = KW_N
 .assert KW_COUNT = $D9 - $80, error, "kw_strtab must hold tokens $80-$D8"
 .assert .ident(.sprintf("kw_off_%d", KW_COUNT - 1)) < 512, error, "kw_strtab offset exceeds 9 bits"
-
-KW_SENTINEL = $AA - $80             ; "+": first char is not a letter
 
 kw_let_start:
 KW_C .set 0
@@ -377,200 +350,98 @@ KW_C .set 0
             .endif
         .endrep
     .endrep
-    .if hi
-        .byte KW_SENTINEL | ((.ident(.sprintf("kw_off_%d", KW_SENTINEL)) >> 1) & $80)
-    .else
-        .byte <.ident(.sprintf("kw_off_%d", KW_SENTINEL))
-    .endif
 .endmacro
 
 kw_cand_tok:    KW_CAND_TABLE 1
 kw_cand_off:    KW_CAND_TABLE 0
-.assert kw_cand_off - kw_cand_tok = KW_C + 1, error, "kw_cand table size mismatch"
+.assert kw_cand_off - kw_cand_tok = KW_C, error, "kw_cand table size mismatch"
+
+; kw_cand_ch1: per candidate, the keyword's SECOND character, with bit 7 set
+; on the last candidate of its letter group. col_match_kw rejects on this
+; byte before it builds a pointer to the keyword — most candidates fail
+; here — and it is how the scan knows where a group ends.
+kw_cand_ch1:
+.repeat 26, L
+    KW_P .set $FF
+    .repeat KW_COUNT, T
+        .if .ident(.sprintf("kw_ch0_%d", T)) = $41 + L
+            .if KW_P <> $FF
+                .byte .ident(.sprintf("kw_ch1_%d", KW_P))
+            .endif
+            KW_P .set T
+        .endif
+    .endrep
+    .if KW_P <> $FF
+        .byte .ident(.sprintf("kw_ch1_%d", KW_P)) | $80
+    .endif
+.endrep
+.assert * - kw_cand_ch1 = KW_C, error, "kw_cand_ch1 size mismatch"
 
 ; ============================================================================
-; colorize_row
+; colorize_line
 ;
-; Entry:  BUF_PTR    = start of logical line in gap buffer (pre-LEFT_COL-skip)
-;         SCREEN_PTR = first screen cell of this row
-;         X          = caller's X (clobbered — caller must save if needed;
-;                      render_viewport's X is its row counter, so the call
-;                      site must do: stx <save> / jsr colorize_row / ldx <save>)
-; Exit:   BUF_PTR restored; color RAM written for COLS cells of this row
-;         A, X, Y clobbered
+; Entry:  LINE_BUF / LINE_LEN = the line (fetch_line), ROW_END = one past
+;         the last column to color (<= LINE_LEN).
+; Exit:   COLOR_BUF[0..ROW_END) written. A, X, Y clobbered.
 ; ============================================================================
 
-colorize_row:
-
-    ; ------------------------------------------------------------------
-    ; Branch on file type:
-    ;   IS_BASIC = $FF → BASIC colorizer
-    ;   IS_BASIC = $00 → assembly colorizer
-    ; ------------------------------------------------------------------
+colorize_line:
     lda IS_BASIC
     bne @is_basic
-    jmp colorize_row_asm    ; IS_BASIC=0 → assembly syntax highlighting
+    jmp colorize_line_asm          ; IS_BASIC=0 → assembly syntax highlighting
 
 @is_basic:
-    ; ------------------------------------------------------------------
-    ; Compute CLR_PTR = SCREEN_PTR + $D400
-    ; ------------------------------------------------------------------
-    clc
-    lda SCREEN_PTR
-    adc #<$D400
-    sta CLR_PTR
-    lda SCREEN_PTR+1
-    adc #>$D400
-    sta CLR_PTR+1
-
-    ; ------------------------------------------------------------------
-    ; Save BUF_PTR on stack (restored at exit)
-    ; ------------------------------------------------------------------
-    lda BUF_PTR+1
-    pha
-    lda BUF_PTR
-    pha
-
-    ; ------------------------------------------------------------------
-    ; Initialise state machine
-    ; State in X register throughout the main loop.
-    ; ------------------------------------------------------------------
-    ldx #STATE_LINENUM
-    lda #0
-    sta CLR_LCOL
-    sta CLR_SCOL
-    sta CLR_PREVLET         ; no previous letter at line start
-
-    ; ------------------------------------------------------------------
-    ; Main character loop — one iteration per logical buffer character.
-    ;
-    ; CLR_LCOL counts all characters from the line start, including those
-    ; scrolled off to the left. clr_emit silently drops color writes when
-    ; CLR_LCOL < LEFT_COL, so off-screen chars are parsed for state but
-    ; produce no output — horizontal scroll is handled correctly at zero cost.
-    ; ------------------------------------------------------------------
-
-@loop:
-    ; Row full?
-    lda CLR_SCOL
-    cmp #COLS
-    beq @tramp_ret
-
-    ; EOF?
-    jsr clr_at_eof
-    bcs @tramp_pad
-
-    ; Peek at current char
     ldy #0
-    lda (BUF_PTR),y
-    cmp #PET_CR
-    beq @tramp_pad
-
-    ; Dispatch — near jump past trampolines
-    jmp @dispatch
-
-    ; Trampolines for the three out-of-range targets above
-@tramp_ret:
-    jmp @restore_and_ret
-@tramp_pad:
-    jmp @pad_to_eol
-
-@dispatch:
-    cpx #STATE_LINENUM
-    beq @s_linenum
-    cpx #STATE_STRING
-    beq @s_string
-    cpx #STATE_REM
-    beq @s_rem
-    cpx #STATE_SPACE
-    beq @s_space
-    jmp @s_normal
+    sty CLR_PREVLET                ; no previous letter at line start
 
     ; ------------------------------------------------------------------
-    ; STATE_LINENUM — leading decimal digits get COL_LINENUM
+    ; Leading decimal digits — the line number
     ; ------------------------------------------------------------------
-@s_linenum:
-    ; A = current char from peek
+@linenum:
+    cpy ROW_END
+    bcs @ret
+    lda LINE_BUF,y
     cmp #'0'
-    bcc @ln_not_digit
+    bcc @spaces
     cmp #'9'+1
-    bcs @ln_not_digit
+    bcs @spaces
     lda #COL_LINENUM
-    jsr clr_emit
-    jsr clr_advance
-    jmp @loop
-
-@ln_not_digit:
-    ; Transition: space → STATE_SPACE, else STATE_NORMAL.
-    ; Do NOT advance — let the new state handle this character.
-    cmp #$20
-    bne @ln_to_normal
-    ldx #STATE_SPACE
-    jmp @s_space
-
-@ln_to_normal:
-    ldx #STATE_NORMAL
-    jmp @s_normal
+    sta COLOR_BUF,y
+    iny
+    bne @linenum                   ; (always: Y < ROW_END <= 255)
 
     ; ------------------------------------------------------------------
-    ; STATE_SPACE — spaces between line number and first statement
+    ; Spaces between the line number and the first statement
     ; ------------------------------------------------------------------
-@s_space:
-    ; A = current char
+@spaces:
+    cpy ROW_END
+    bcs @ret
+    lda LINE_BUF,y
     cmp #$20
-    bne @sp_end
+    bne @normal
     lda SETTING_FG
-    jsr clr_emit
-    jsr clr_advance
-    jmp @loop
+    sta COLOR_BUF,y
+    iny
+    bne @spaces                    ; (always)
 
-@sp_end:
-    ; Non-space: transition to NORMAL without consuming this char
-    ldx #STATE_NORMAL
-    jmp @s_normal
+@ret:
+    rts
 
     ; ------------------------------------------------------------------
-    ; STATE_STRING — everything is COL_STRING until closing quote
+    ; Normal — keyword scan, quote detection, literal fallback
     ; ------------------------------------------------------------------
-@s_string:
-    lda #COL_STRING
-    jsr clr_emit
-    ldy #0
-    lda (BUF_PTR),y
-    cmp #$22                ; closing " ?
-    bne @str_no_close
-    ldx #STATE_NORMAL
-@str_no_close:
-    jsr clr_advance
-    jmp @loop
-
-    ; ------------------------------------------------------------------
-    ; STATE_REM — everything until CR is COL_REM
-    ; ------------------------------------------------------------------
-@s_rem:
-    lda #COL_REM
-    jsr clr_emit
-    jsr clr_advance
-    jmp @loop
-
-    ; ------------------------------------------------------------------
-    ; STATE_NORMAL — keyword scan, quote detection, literal fallback
-    ; ------------------------------------------------------------------
-@s_normal:
-    ; Re-read current char (may have been reached via state transition).
-    ldy #0
-    lda (BUF_PTR),y
+@literal:
+    lda SETTING_FG
+    sta COLOR_BUF,y
+    iny
+@normal:
+    cpy ROW_END
+    bcs @ret
+    lda LINE_BUF,y
 
     ; String literal?
-    cmp #$22                        ; $22 = '"'
-    bne @n_classify
-    ldx #STATE_STRING
-    lda #0
-    sta CLR_PREVLET
-    lda #COL_STRING             ; opening " is green like the rest of the string
-    jsr clr_emit
-    jsr clr_advance
-    jmp @loop
+    cmp #$22
+    beq @string
 
     ; --------------------------------------------------------------
     ; Decide whether a keyword match is even worth attempting here.
@@ -579,217 +450,127 @@ colorize_row:
     ;                     previous char was not a letter (CLR_PREVLET=0).
     ;                     Mid-identifier letters can't begin a keyword,
     ;                     so skip the whole table scan for them.
-    ;   Operator (+ - * / ^ > = <): single-char keywords; always attempt
-    ;                     (cheap, and never "mid-word").
+    ;   Operator (+ - * / ^ > = <): single-char keywords, always
+    ;                     keyword-colored.
     ;   Anything else:    plain literal.
-    ;
-    ; This collapses col_match_kw from once-per-char to once-per-word,
-    ; which is the dominant cost on a typical line.
     ; --------------------------------------------------------------
-@n_classify:
-    ; A = current char. Is it a letter?
     cmp #$41
-    bcc @n_not_letter               ; < 'A'
+    bcc @not_letter
     cmp #$5A+1
-    bcs @n_not_letter               ; > 'Z'
-    ; Letter. Word start?
-    ldy CLR_PREVLET
-    bne @n_midword_letter           ; prev was a letter -> not a word start
-    jmp @n_try_kw                   ; word start -> attempt match
-@n_midword_letter:
-    ; Mid-identifier letter: literal, and we are still inside a word.
-    lda #1
-    sta CLR_PREVLET
-    jmp @n_emit_literal
+    bcs @not_letter
+    ldx CLR_PREVLET
+    bne @literal                   ; mid-word letter (flag stays set)
+    jsr col_match_kw               ; A = the letter; C=1 → CLR_KWLEN, KW_TOKEN
+    bcs @keyword
+    ; No keyword here: the letter starts an identifier, so the rest of
+    ; the word is skipped.
+    inc CLR_PREVLET                ; 0 → 1
+    bne @literal                   ; (always)
 
-@n_not_letter:
-    ; Not a letter — clear the word flag, then check operator chars.
-    ldy #0
-    sty CLR_PREVLET
-    ; Operator single-char keywords: + - * / ^ > = < — dispatch directly.
-    ; Sending them through col_match_kw cost the 8-byte lookahead fill
-    ; plus a table walk ('=' scanned ~50 entries ≈ 2K cycles), and
-    ; operators appear several times on nearly every BASIC line.
-    ldx #7
-@n_op_scan:
-    cmp col_op_chars,x
-    beq @n_op_hit
-    dex
-    bpl @n_op_scan
-    ; Plain literal char.
-    jmp @n_emit_literal
-@n_op_hit:
-    lda col_op_tokens,x
-    sta KW_TOKEN
-    lda #1
-    sta CLR_KWLEN
-    jmp @n_kw_hit                   ; paint one keyword-colored cell
-
-    ; BASIC keyword? (buffer is plain text; match keyword strings, not tokens)
-@n_try_kw:
-    jsr col_match_kw                ; A = the letter; C=1 -> CLR_KWLEN=len, KW_TOKEN=token
-    bcc @n_no_match
-
-    ; Matched: paint CLR_KWLEN cells with the keyword color and advance past
-    ; the whole keyword. col_match_kw clobbered X (state); we restore it after.
-@n_kw_hit:
-    lda CLR_KWLEN
-    sta CLR_TMP                     ; cells remaining to paint/advance
-@n_kw_loop:
+@not_letter:
+    ldx #0
+    stx CLR_PREVLET
+    ; Operators * + - / < = > ^ get the keyword color. ($2A-$2F are
+    ; * + , - . / and $3C-$3E are < = >.)
+    cmp #$2A
+    bcc @literal
+    cmp #$30
+    bcs @op_high
+    cmp #$2C                       ; ','
+    beq @literal
+    cmp #$2E                       ; '.'
+    beq @literal
+    bne @operator                  ; (always)
+@op_high:
+    cmp #$5E                       ; '^'
+    beq @operator
+    cmp #$3C
+    bcc @literal
+    cmp #$3F
+    bcs @literal
+@operator:
     lda #COL_KEYWORD
-    jsr clr_emit
-    jsr clr_advance
-    dec CLR_TMP
-    bne @n_kw_loop
+    sta COLOR_BUF,y
+    iny
+    bne @normal                    ; (always)
 
-    ; We just advanced past a complete keyword; clr_advance left BUF_PTR on
-    ; the following char, so the next char is, by definition, a word start.
-    lda #0
-    sta CLR_PREVLET
-
-    ; REM ($8F)? rest of line is a comment.
-    ldx #STATE_NORMAL
+    ; Matched: paint CLR_KWLEN cells with the keyword color (as many as
+    ; are inside ROW_END).
+@keyword:
+    ldx CLR_KWLEN
+@kw_paint:
+    cpy ROW_END
+    bcs @ret
+    lda #COL_KEYWORD
+    sta COLOR_BUF,y
+    iny
+    dex
+    bne @kw_paint
+    ; The char after a complete keyword is, by definition, a word start
+    ; (CLR_PREVLET is still 0). REM ($8F)? The rest of the line is a comment.
     lda KW_TOKEN
     cmp #$8F
-    bne @n_kw_done
-    ldx #STATE_REM
-@n_kw_done:
-    jmp @loop
+    bne @normal
 
-@n_no_match:
-    ; col_match_kw failed. If this char was a letter it still starts an
-    ; identifier word, so mark CLR_PREVLET so the rest of the word is skipped.
-    ldy #0
-    lda (BUF_PTR),y
-    cmp #$41
-    bcc @n_emit_literal
-    cmp #$5A+1
-    bcs @n_emit_literal
-    lda #1
-    sta CLR_PREVLET
-
-    ; Plain PETSCII char — emit default foreground color
-@n_emit_literal:
-@n_literal:
-    ldx #STATE_NORMAL
-    lda SETTING_FG
-    jsr clr_emit
-    jsr clr_advance
-    jmp @loop
-
-
-@pad_to_eol:
-    ldy CLR_SCOL
-@pad_loop:
-    cpy #COLS
-    beq @restore_and_ret
-    lda SETTING_FG
-    sta (CLR_PTR),y
+    ; ------------------------------------------------------------------
+    ; REM — everything to the end of the line is COL_REM
+    ; ------------------------------------------------------------------
+@rem:
+    cpy ROW_END
+    bcs @ret
+    lda #COL_REM
+    sta COLOR_BUF,y
     iny
-    jmp @pad_loop
+    bne @rem                       ; (always)
 
     ; ------------------------------------------------------------------
-    ; Restore BUF_PTR from stack and return
+    ; String — COL_STRING from the opening quote through the closing one
     ; ------------------------------------------------------------------
-@restore_and_ret:
-    pla
-    sta BUF_PTR
-    pla
-    sta BUF_PTR+1
+@string:
+    ldx #0
+    stx CLR_PREVLET
+@str_loop:
+    lda #COL_STRING
+    sta COLOR_BUF,y
+    iny
+    cpy ROW_END
+    bcs @str_ret
+    lda LINE_BUF,y
+    cmp #$22
+    bne @str_loop
+    lda #COL_STRING                ; the closing quote
+    sta COLOR_BUF,y
+    iny
+    jmp @normal
+@str_ret:
     rts
 
 ; ============================================================================
-; clr_emit — write color byte A to color RAM if in the visible window.
+; col_match_kw — keyword match at a word start in LINE_BUF.
 ;
-; Visible: CLR_LCOL >= LEFT_COL and CLR_SCOL < COLS.
-; If visible, stores A at (CLR_PTR)+CLR_SCOL and increments CLR_SCOL.
-; Preserves X and Y.
-; ============================================================================
-
-clr_emit:
-    pha
-    lda CLR_LCOL
-    cmp LEFT_COL
-    bcc @skip               ; not yet in visible window
-    lda CLR_SCOL
-    cmp #COLS
-    bcs @skip               ; row already full
-    pla
-    ldy CLR_SCOL
-    sta (CLR_PTR),y
-    inc CLR_SCOL
-    rts
-@skip:
-    pla
-    rts
-
-; ============================================================================
-; clr_advance — increment CLR_LCOL and advance BUF_PTR by one,
-; warping across the gap if BUF_PTR reaches GAP_START. Preserves X and Y.
-; ============================================================================
-
-clr_advance:
-    inc CLR_LCOL
-    inc BUF_PTR
-    bne @check_gap
-    inc BUF_PTR+1
-@check_gap:
-    lda BUF_PTR
-    cmp GAP_START
-    bne @done
-    lda BUF_PTR+1
-    cmp GAP_START+1
-    bne @done
-    lda GAP_END
-    sta BUF_PTR
-    lda GAP_END+1
-    sta BUF_PTR+1
-@done:
-    rts
-
-; ============================================================================
-; clr_at_eof — set C=1 if BUF_PTR >= work_buf_end. Preserves X and Y.
-; ============================================================================
-
-clr_at_eof:
-    lda BUF_PTR+1
-    cmp #>work_buf_end
-    bne @done
-    lda BUF_PTR
-    cmp #<work_buf_end
-@done:
-    rts
-
-; ============================================================================
-; col_match_kw — gap-aware keyword scan at the current colorizer position
-; (BUF_PTR, which may be just before the gap).
-;
-; The buffer is plain PETSCII text (keywords are NOT tokenized — MODDET/MODTOK
-; keep work_buf in plain text). This routine matches the text at BUF_PTR
-; against the keyword table (kw_strtab / kw_len_tab, token order $80-$D8) and
-; accepts the first full match in token order (INPUT# before INPUT, GOTO
-; before GO, ...).
+; The buffer is plain PETSCII text (keywords are NOT tokenized). This
+; routine matches the text at LINE_BUF+Y against the keyword table
+; (kw_strtab / kw_len_tab, token order $80-$D8) and accepts the first full
+; match in token order (INPUT# before INPUT, GOTO before GO, ...).
 ;
 ; Only keywords starting with the current letter can match, so the scan goes
 ; through that letter's group in the first-letter index (kw_let_start /
 ; kw_cand_*), which holds those keywords in token order: same candidates,
 ; same order, same result as walking the whole table, but a word start
 ; tries ~5 entries instead of ~89, and letters no keyword starts with
-; (B H J K Q X Y Z) return at once without filling the lookahead.
+; (B H J K Q X Y Z) return at once.
 ;
-; To stay correct across the gap, it copies up to 9 logical characters
-; ahead into COL_PEEK using the same gap-warp rule as clr_advance, padding with
-; $00 at CR / EOF / gap-of-document. The flat COL_PEEK buffer is then matched.
+; A keyword that runs straight into another letter is not one (PRINTER
+; must not match PRINT). The char after the last one compared is always
+; inside LINE_BUF: at worst it is the 0 that ends the line.
 ;
-; Entry:  A = char at BUF_PTR, a letter ($41-$5A)
+; Entry:  A = char at LINE_BUF+Y, a letter ($41-$5A)
 ; Returns:
 ;   C=1  match → CLR_KWLEN = char count, KW_TOKEN = token byte ($80-$D8)
 ;   C=0  no match
-; Clobbers A, X, Y, CLR_CTMP, CLR_TMP (candidate index), CLR_KWLEN, KW_TOKEN.
-; Preserves BUF_PTR.
+; Preserves Y. Clobbers A, X, CLR_CTMP, TXT_PTR, CLR_TMP, CLR_Y,
+; CLR_KWLEN, KW_TOKEN.
 ; ============================================================================
-COL_PEEK_LEN = 9                ; fill 9: 8 for the longest keyword + 1 trailing
-                                ; boundary char (so PRINTER won't match PRINT)
 
 col_match_kw:
     ; ---- First-letter index: no keyword starts with this letter -> done ----
@@ -802,60 +583,27 @@ col_match_kw:
     rts
 @have_cands:
     sta CLR_TMP                 ; CLR_TMP = index of first candidate
+    sty CLR_Y
 
-    ; ---- Fill COL_PEEK[0..8] with logical lookahead, gap-aware ----
-    lda BUF_PTR
-    sta CLR_CTMP
-    lda BUF_PTR+1
-    sta CLR_CTMP+1
-    ldx #0                      ; X = COL_PEEK index
-@peek_loop:
-    ; At end of document? (CLR_CTMP >= work_buf_end)
-    lda CLR_CTMP+1
-    cmp #>work_buf_end
-    bne @peek_read
-    lda CLR_CTMP
-    cmp #<work_buf_end
-    bcs @peek_pad               ; reached end of buffer -> pad with $00
-@peek_read:
-    ldy #0
-    lda (CLR_CTMP),y
-    cmp #PET_CR
-    beq @peek_pad               ; CR ends the logical line -> pad
-    sta COL_PEEK,x
-    ; advance CLR_CTMP by one, warping the gap exactly like clr_advance
-    inc CLR_CTMP
-    bne @peek_nogap
-    inc CLR_CTMP+1
-@peek_nogap:
-    lda CLR_CTMP
-    cmp GAP_START
-    bne @peek_next
-    lda CLR_CTMP+1
-    cmp GAP_START+1
-    bne @peek_next
-    lda GAP_END
-    sta CLR_CTMP
-    lda GAP_END+1
-    sta CLR_CTMP+1
-@peek_next:
-    inx
-    cpx #COL_PEEK_LEN
-    bcc @peek_loop
-    jmp @match
-@peek_pad:
-    lda #0
-@peek_pad_loop:
-    sta COL_PEEK,x
-    inx
-    cpx #COL_PEEK_LEN
-    bcc @peek_pad_loop
+    ; TXT_PTR = LINE_BUF + Y: the word
+    tya
+    clc
+    adc #<LINE_BUF
+    sta TXT_PTR
+    lda #>LINE_BUF
+    adc #0
+    sta TXT_PTR+1
 
-    ; ---- Match COL_PEEK against this letter's candidates ----
-@match:
 @mk_try:
-    ; CLR_CTMP = kw_strtab + 9-bit offset of candidate CLR_TMP
+    ; Second character first: it rules out most candidates for the cost
+    ; of one compare. (At the end of the line it is the 0 terminator.)
     ldx CLR_TMP
+    lda kw_cand_ch1,x
+    and #$7F
+    ldy #1
+    cmp (TXT_PTR),y
+    bne @mk_next
+    ; CLR_CTMP = kw_strtab + 9-bit offset of candidate CLR_TMP
     lda kw_cand_tok,x
     asl                         ; C = offset bit 8
     lda #>kw_strtab
@@ -874,332 +622,173 @@ col_match_kw:
     sta KW_TOKEN                ; current token being tried
     lda kw_len_tab,x
     sta CLR_KWLEN               ; candidate length
-    ldy #0
+    ldy #2                      ; chars 0 and 1 are known to match
+    bne @mk_len                 ; (always)
 @mk_cmp:
     lda (CLR_CTMP),y            ; keyword char
-    cmp COL_PEEK,y              ; lookahead char
-    bne @mk_miss
+    cmp (TXT_PTR),y             ; line char
+    bne @mk_next
     iny
+@mk_len:
     cpy CLR_KWLEN
     bcc @mk_cmp
-    ; ---- Full character match. Reject if this is an alphabetic keyword
-    ; that runs straight into another letter (PRINTER must not match PRINT).
-    ; Operators (+, =, etc.) are non-alphabetic and always accepted. ----
-    lda COL_PEEK            ; first char of the candidate
+    ; ---- Full character match. Reject if the keyword runs straight into
+    ; another letter. Y = CLR_KWLEN: the char after the keyword. ----
+    lda (TXT_PTR),y
     cmp #$41
-    bcc @mk_accept          ; not a letter -> operator/etc., accept
+    bcc @mk_accept          ; not a letter -> real boundary
     cmp #$5A+1
-    bcs @mk_accept
-    ; Alphabetic keyword: Y == CLR_KWLEN, so COL_PEEK,y is the trailing char.
-    lda COL_PEEK,y
-    cmp #$41
-    bcc @mk_accept          ; trailing char not a letter -> real boundary
-    cmp #$5A+1
-    bcs @mk_accept
-    ; Trailing letter -> this was a longer identifier; reject this candidate.
-    jmp @mk_miss
+    bcc @mk_next            ; a letter -> a longer identifier
 @mk_accept:
-    ; full match — KW_TOKEN and CLR_KWLEN already set
+    ldy CLR_Y
     sec
     rts
-@mk_miss:
-    ; A mismatch on the first char means we ran off the end of this letter's
-    ; group (every candidate inside it shares the first char): no match.
-    cpy #0
-    beq @mk_no_match
+@mk_next:
+    ldx CLR_TMP
+    lda kw_cand_ch1,x
+    bmi @mk_no_match            ; that was the last one for this letter
     inc CLR_TMP                 ; next candidate
-    jmp @mk_try
+    bne @mk_try                 ; (always)
 @mk_no_match:
+    ldy CLR_Y
     clc
     rts
 
-; Single-char operator dispatch for @n_op_scan — chars and their BASIC
-; tokens (indices must stay aligned between the two tables).
-col_op_chars:  .byte $2A,$2B,$2D,$2F,$3C,$3D,$3E,$5E   ; * + - / < = > ^
-col_op_tokens: .byte $AC,$AA,$AB,$AD,$B3,$B2,$B1,$AE
-
-
 ; ============================================================================
-; col_try_keyword — longest-first keyword scan at BUF_PTR.
+; colorize_line_asm — assembly source.
 ;
-; Buffer contains PETSCII uppercase. colortab chars are PETSCII.
+;   start of line   ';' comment · '.' directive · '*' (as in *=) then the
+;                   operand · blanks, then a mnemonic · anything else is a
+;                   label, which runs to its ':'
+;   mnemonic        to the next blank or ';', then the operand
+;   operand         text color; '"' opens a string, ';' a comment
 ;
-; Returns:
-;   C=1  match found:
-;          CLR_KWLEN = length in chars, with bit 7 SET if keyword was REM
-;   C=0  no match
-;
-; Clobbers A, X, Y. CLR_CTMP used as table pointer.
+; Same entry and exit as colorize_line.
 ; ============================================================================
 
-; ============================================================================
-; col_try_keyword — keyword scan for the colorizer, sharing tok_kwtab with
-; the BASIC 65 tokenizer.
-;
-; tok_kwtab format:  [prefix][token][chars... last char has bit 7 set]
-;                    sentinel: $FF in prefix slot.
-;
-; Differences from tok_try_keyword:
-;   - Does NOT consume from any source pointer; just matches at (BUF_PTR),y
-;     and returns the length so the caller can paint that many color cells.
-;   - Returns:
-;        C=1 on match  → CLR_KWLEN = char count, KW_TOKEN = BASIC token byte
-;                         (caller checks KW_TOKEN == $8F for REM)
-;        C=0 on no match
-;   - Ignores the prefix byte for color purposes; the colorizer doesn't care
-;     whether a keyword is single-byte ($00 prefix) or multi-byte (CE/E0/FE).
-;
-; ZP usage:
-;   CLR_CTMP   — table walking pointer
-;   CLR_KWLEN  — length on match (count of matched chars)
-;   KW_TOKEN   — token byte of the matched entry (or last attempted)
-;   CLR_TMP    — case-folded keyword char (scratch)
-;   X          — match length counter / mismatch-skip flag
-;   Y          — index into both table chars and buffer chars
-; ============================================================================
-colorize_row_asm:
-
-    ; Compute CLR_PTR = SCREEN_PTR + $D400
-    clc
-    lda SCREEN_PTR
-    adc #<$D400
-    sta CLR_PTR
-    lda SCREEN_PTR+1
-    adc #>$D400
-    sta CLR_PTR+1
-
-    ; Save BUF_PTR on stack
-    lda BUF_PTR+1
-    pha
-    lda BUF_PTR
-    pha
-
-    ; Init state
-    ldx #STATE_ASM_SOL
-    lda #0
-    sta CLR_LCOL
-    sta CLR_SCOL
-
-@asm_loop:
-    lda CLR_SCOL
-    cmp #COLS
-    beq @asm_tramp_ret
-
-    jsr clr_at_eof
-    bcs @asm_tramp_pad
-
+colorize_line_asm:
     ldy #0
-    lda (BUF_PTR),y
-    cmp #PET_CR
-    beq @asm_tramp_pad
-
-    jmp @asm_dispatch
-
-@asm_tramp_ret:
-    jmp @asm_restore_and_ret
-@asm_tramp_pad:
-    jmp @asm_pad_to_eol
-
-@asm_dispatch:
-    cpx #STATE_ASM_COMMENT
-    bne :+
-    jmp @asm_s_comment
-:   cpx #STATE_ASM_STRING
-    bne :+
-    jmp @asm_s_string
-:   cpx #STATE_ASM_OPERAND
-    bne :+
-    jmp @asm_s_operand
-:   cpx #STATE_ASM_MNEM
-    bne :+
-    jmp @asm_s_mnem
-:   cpx #STATE_ASM_LABEL
-    bne :+
-    jmp @asm_s_label
-:   ; STATE_ASM_SOL — fall through
 
     ; ------------------------------------------------------------------
-    ; STATE_ASM_SOL — start of line, figure out what we're looking at
+    ; Start of line (and again after a label's ':')
     ; ------------------------------------------------------------------
-@asm_s_sol:
-    ; A = first non-CR char on the line
-    ; ';' → full-line comment
-    cmp #$3B
-    bne @sol_not_comment
-    ldx #STATE_ASM_COMMENT
-    jmp @asm_s_comment
-@sol_not_comment:
-    ; '.' → directive (.byte .word .org .text)
-    cmp #$2E
-    bne @sol_not_dot
-    lda #0
-    sta CLR_TMP             ; token length counter
+@sol:
+    cpy ROW_END
+    bcs @ret
+    lda LINE_BUF,y
+    cmp #$3B                ; ';' → full-line comment
+    bne :+
+    jmp @comment
+:   cmp #$2E                ; '.' → directive (.byte .word .org .text)
+    bne :+
+    ldx #COL_ASM_DIRECTIVE
+    bne @mnem               ; (always)
+:   cmp #$2A                ; '*' → *= org shorthand
+    bne :+
     lda #COL_ASM_DIRECTIVE
-    sta CLR_KWLEN           ; color to apply when token done
-    ldx #STATE_ASM_MNEM
-    jmp @asm_s_mnem
-@sol_not_dot:
-    ; '*' → *= org shorthand
-    cmp #$2A
-    bne @sol_not_star
-    lda #COL_ASM_DIRECTIVE
-    jsr clr_emit
-    jsr clr_advance
-    ldx #STATE_ASM_OPERAND
-    jmp @asm_loop
-@sol_not_star:
-    ; ' ' or TAB → leading whitespace, mnemonic follows
-    cmp #$20
-    beq @sol_whitespace
-    cmp #$09                ; TAB
-    beq @sol_whitespace
-    ; Letter/digit/_ → start of label
-    ldx #STATE_ASM_LABEL
-    jmp @asm_s_label
-@sol_whitespace:
-    lda SETTING_FG
-    jsr clr_emit
-    jsr clr_advance
-    ; After whitespace, look for mnemonic
-    ldy #0
-    lda (BUF_PTR),y
-    cmp #$20
-    beq @sol_whitespace_cont    ; more whitespace
-    cmp #$09
-    beq @sol_whitespace_cont
-    cmp #$3B
-    beq @sol_to_comment         ; ';' — empty statement
-    cmp #PET_CR
-    beq @asm_tramp_pad
-    ; Non-space non-comment → start mnemonic
-    lda #0
-    sta CLR_TMP
-    lda #COL_ASM_MNEM
-    sta CLR_KWLEN
-    ldx #STATE_ASM_MNEM
-    jmp @asm_s_mnem
-@sol_whitespace_cont:
-    jmp @asm_loop
-@sol_to_comment:
-    ldx #STATE_ASM_COMMENT
-    jmp @asm_s_comment
-
-    ; ------------------------------------------------------------------
-    ; STATE_ASM_LABEL — consuming label chars until ':' or non-ident
-    ; ------------------------------------------------------------------
-@asm_s_label:
-    ldy #0
-    lda (BUF_PTR),y         ; re-read current char (A may be stale on some paths)
-    ; ':' ends the label — emit label color for the colon too
-    cmp #$3A
-    beq @label_colon
-    ; Letter, digit, underscore → label char
-    ; Anything else (space, ;, CR) → label done without colon (treat as mnemonic?)
-    ; Emit cyan for label chars
-    lda #COL_ASM_LABEL
-    jsr clr_emit
-    jsr clr_advance
-    jmp @asm_loop
-@label_colon:
-    lda #COL_ASM_LABEL
-    jsr clr_emit
-    jsr clr_advance
-    ; After ':', expect whitespace then mnemonic
-    ldx #STATE_ASM_SOL      ; reuse SOL to handle whitespace→mnemonic
-    jmp @asm_loop
-
-    ; ------------------------------------------------------------------
-    ; STATE_ASM_MNEM — consuming mnemonic/directive token chars
-    ; Stops at first whitespace, ';', or CR.
-    ; CLR_KWLEN = color to emit. CLR_TMP = chars consumed so far.
-    ; ------------------------------------------------------------------
-@asm_s_mnem:
-    ldy #0
-    lda (BUF_PTR),y
-    cmp #$20
-    beq @mnem_done
-    cmp #$09
-    beq @mnem_done
-    cmp #$3B                ; ';'
-    beq @mnem_done
-    cmp #PET_CR
-    beq @mnem_done
-    ; Emit token char in keyword color
-    lda CLR_KWLEN
-    jsr clr_emit
-    jsr clr_advance
-    inc CLR_TMP
-    jmp @asm_loop
-@mnem_done:
-    ; Token ended — transition to OPERAND (whitespace will be emitted there)
-    ldx #STATE_ASM_OPERAND
-    jmp @asm_s_operand
-
-    ; ------------------------------------------------------------------
-    ; STATE_ASM_OPERAND — operand territory, default color
-    ; Watch for '"' (string) and ';' (comment)
-    ; ------------------------------------------------------------------
-@asm_s_operand:
-    ldy #0
-    lda (BUF_PTR),y
-    cmp #$3B                ; ';' → comment
-    bne @operand_not_comment
-    ldx #STATE_ASM_COMMENT
-    jmp @asm_s_comment
-@operand_not_comment:
-    cmp #$22                ; '"' → string
-    bne @operand_not_string
-    ldx #STATE_ASM_STRING
-    lda #COL_ASM_STRING     ; opening " is green like the rest of the string
-    jsr clr_emit
-    jsr clr_advance
-    jmp @asm_loop
-@operand_not_string:
-    lda SETTING_FG
-    jsr clr_emit
-    jsr clr_advance
-    jmp @asm_loop
-
-    ; ------------------------------------------------------------------
-    ; STATE_ASM_COMMENT — everything until CR is gray
-    ; ------------------------------------------------------------------
-@asm_s_comment:
-    lda #COL_ASM_COMMENT
-    jsr clr_emit
-    jsr clr_advance
-    jmp @asm_loop
-
-    ; ------------------------------------------------------------------
-    ; STATE_ASM_STRING — inside "..." — green until closing quote
-    ; ------------------------------------------------------------------
-@asm_s_string:
-    lda #COL_ASM_STRING
-    jsr clr_emit
-    ldy #0
-    lda (BUF_PTR),y
-    cmp #$22                ; closing "?
-    bne @asm_str_no_close
-    ldx #STATE_ASM_OPERAND
-@asm_str_no_close:
-    jsr clr_advance
-    jmp @asm_loop
-
-    ; ------------------------------------------------------------------
-    ; Pad + restore
-    ; ------------------------------------------------------------------
-@asm_pad_to_eol:
-    ldy CLR_SCOL
-@asm_pad_loop:
-    cpy #COLS
-    beq @asm_restore_and_ret
-    lda SETTING_FG
-    sta (CLR_PTR),y
+    sta COLOR_BUF,y
     iny
-    jmp @asm_pad_loop
+    bne @operand            ; (always)
+:   cmp #$20
+    beq @blank
+    cmp #$09                ; TAB
+    bne @label              ; letter/digit/_ → start of label
 
-@asm_restore_and_ret:
-    pla
-    sta BUF_PTR
-    pla
-    sta BUF_PTR+1
+    ; Leading blanks; the first thing after them is a mnemonic.
+@blank:
+    lda SETTING_FG
+    sta COLOR_BUF,y
+    iny
+    cpy ROW_END
+    bcs @ret
+    lda LINE_BUF,y
+    cmp #$20
+    beq @blank
+    cmp #$09
+    beq @blank
+    cmp #$3B                ; ';' — empty statement
+    beq @comment
+    ldx #COL_ASM_MNEM
+    ; fall through
+
+    ; ------------------------------------------------------------------
+    ; Mnemonic or directive, in color X: to the next blank or ';'
+    ; ------------------------------------------------------------------
+@mnem:
+    stx CLR_KWLEN
+@mnem_loop:
+    cpy ROW_END
+    bcs @ret
+    lda LINE_BUF,y
+    cmp #$20
+    beq @operand
+    cmp #$09
+    beq @operand
+    cmp #$3B
+    beq @comment
+    lda CLR_KWLEN
+    sta COLOR_BUF,y
+    iny
+    bne @mnem_loop          ; (always)
+
+@ret:
+    rts
+
+    ; ------------------------------------------------------------------
+    ; Operand — text color; watch for '"' (string) and ';' (comment)
+    ; ------------------------------------------------------------------
+@operand:
+    cpy ROW_END
+    bcs @ret
+    lda LINE_BUF,y
+    cmp #$3B
+    beq @comment
+    cmp #$22
+    beq @string
+    lda SETTING_FG
+    sta COLOR_BUF,y
+    iny
+    bne @operand            ; (always)
+
+    ; ------------------------------------------------------------------
+    ; String — green from the opening quote through the closing one
+    ; ------------------------------------------------------------------
+@string:
+    lda #COL_ASM_STRING
+    sta COLOR_BUF,y
+    iny
+    cpy ROW_END
+    bcs @ret
+    lda LINE_BUF,y
+    cmp #$22
+    bne @string
+    lda #COL_ASM_STRING     ; the closing quote
+    sta COLOR_BUF,y
+    iny
+    bne @operand            ; (always)
+
+    ; ------------------------------------------------------------------
+    ; Comment — everything to the end of the line
+    ; ------------------------------------------------------------------
+@comment:
+    cpy ROW_END
+    bcs @ret
+    lda #COL_ASM_COMMENT
+    sta COLOR_BUF,y
+    iny
+    bne @comment            ; (always)
+
+    ; ------------------------------------------------------------------
+    ; Label — everything up to and including its ':', then start of line
+    ; ------------------------------------------------------------------
+@label:
+    ldx LINE_BUF,y
+    lda #COL_ASM_LABEL
+    sta COLOR_BUF,y
+    iny
+    cpx #$3A
+    bne :+
+    jmp @sol
+:   cpy ROW_END
+    bcc @label
     rts

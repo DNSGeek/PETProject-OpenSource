@@ -2319,19 +2319,52 @@ ensure_cursor_visible:
     jmp ensure_cursor_visible
 
 @cursor_below:
+    lda #CONTENT_ROWS-1     ; scroll just far enough: cursor on the last row
+    jmp anchor_cursor_row
+
+@apply_hscroll:
+    lda CURSOR_COL
+    cmp LEFT_COL
+    bcs @check_right
+    sta LEFT_COL
+@check_right:
+    lda LEFT_COL
+    clc
+    adc #(COLS - 1)
+    cmp CURSOR_COL
+    bcs @to_visual
+    lda CURSOR_COL
+    sec
+    sbc #(COLS - 1)
+    sta LEFT_COL
+@to_visual:
+    lda CURSOR_COL
+    sec
+    sbc LEFT_COL
+    sta CURSOR_COL
+    rts
+
+; ============================================================================
+; anchor_cursor_row — scroll so the cursor's line is on content row A
+; (0..CONTENT_ROWS-1), or as near it as the start of the document allows,
+; then ensure_cursor_visible.  Used when the cursor drops below the window
+; (row CONTENT_ROWS-1) and to put the view back after a save.
+; ============================================================================
+anchor_cursor_row:
     ; Walk backward from cursor (GAP_START) through pre-gap content to find
-    ; the line that belongs at the top of the viewport. Bounded by
-    ; CONTENT_ROWS lines of backward scanning.
+    ; the line that belongs at the top of the viewport. Bounded by A+1
+    ; lines of backward scanning.
+    ; Count row+1 CRs back (not row): after the k-th CR, one-past-it is the
+    ; start of line L-k+1, so a counter of ROWS-1 put the cursor on row
+    ; ROWS-2 and crossing the bottom edge visibly jumped the viewport two
+    ; lines instead of scrolling one.
+    clc
+    adc #1
+    sta TMP+1               ; TMP+1: line counter (get_col uses TMP lo only)
     lda GAP_START
     sta TXT_PTR
     lda GAP_START+1
     sta TXT_PTR+1
-    ; Count CONTENT_ROWS CRs back (not CONTENT_ROWS-1): after the k-th CR,
-    ; one-past-it is the start of line L-k+1, so a counter of ROWS-1 put
-    ; the cursor on row ROWS-2 and crossing the bottom edge visibly jumped
-    ; the viewport two lines instead of scrolling one.
-    lda #CONTENT_ROWS
-    sta TMP+1               ; TMP+1: line counter (this routine uses TMP lo only)
 @cb_back:
     lda TXT_PTR            ; at BOF?
     cmp #<work_buf
@@ -2360,28 +2393,6 @@ ensure_cursor_visible:
     lda TXT_PTR+1
     sta TOP_LINE+1
     jmp ensure_cursor_visible
-
-@apply_hscroll:
-    lda CURSOR_COL
-    cmp LEFT_COL
-    bcs @check_right
-    sta LEFT_COL
-@check_right:
-    lda LEFT_COL
-    clc
-    adc #(COLS - 1)
-    cmp CURSOR_COL
-    bcs @to_visual
-    lda CURSOR_COL
-    sec
-    sbc #(COLS - 1)
-    sta LEFT_COL
-@to_visual:
-    lda CURSOR_COL
-    sec
-    sbc LEFT_COL
-    sta CURSOR_COL
-    rts
 
 ; ============================================================================
 ; compute_cursor_addr — TXT_PTR = screen RAM address of cursor cell.
@@ -3359,6 +3370,9 @@ FNAME_LEN:       .res 1             ; length of FNAME_BUF content (must follow i
 FNAME_STASH:     .res 17            ; FNAME_BUF+FNAME_LEN saved around a load
 DSK_PEND_FNAME:  .res 16            ; MODDSK's chosen file, adopted on load
 DSK_PEND_LEN:    .res 1
+DSK_PEND_TYPE:   .res 1             ; its CBM type byte ($81 = SEQ)
+SAVE_CUR:        .res 2             ; cursor (GAP_START) before a save closed the gap
+SAVE_ROW:        .res 1             ; and the screen row it was on
 IO_STATUS:       .res 1             ; ST value captured after file operations
 PROMPT_IS_SAVE:  .res 1
 LOAD_AS_SOURCE:  .res 1             ; F6 load: 1 = force SEQ source (",S,R", no
@@ -3392,6 +3406,8 @@ TC_DELCNT:    .res 1    ; chars removed from gap (used to restore on no-match)
 C128_PKEY_SAVE_LEN = 18            ; PKYLEN[0..9] + PKYDEF[0..7], contiguous
 C128_PKEY_SAVE: .res C128_PKEY_SAVE_LEN
 C128_MMU_SAVE:  .res 3             ; RCR, PCR A, PCR B as found at startup
+C128_ASM_ERR_LEN = 24              ; MODASM's ASM_ERR, line (2), message (21)
+C128_ASM_ERR:   .res C128_ASM_ERR_LEN ; copied out of bank 0 after a module call
 ; The buffer is not part of this image: it is bank 1, $4000-$BFFF
 ; (layout.inc). Same symbols as the C64 build, so nothing else changes.
 work_buf     = EDITOR_BUF_BASE

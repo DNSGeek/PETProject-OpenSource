@@ -116,8 +116,9 @@ prompt_restore_fname:
 ; ============================================================================
 
 do_load_file_from_fname:
-    lda #0
-    sta LOAD_AS_SOURCE      ; module-driven loads use normal PRG behavior
+    lda #0                  ; normal PRG behavior
+load_from_fname_a:          ; A = LOAD_AS_SOURCE: 1 loads the way F6 does
+    sta LOAD_AS_SOURCE
 load_body:
     ; IS_BASIC / IS_NEW_FILE are set by each success path below, never
     ; before: a failed load must leave the current document's flags alone.
@@ -361,6 +362,16 @@ load_body:
 ; ============================================================================
 
 do_save_file:
+    ; The cursor IS the gap, and saving closes the gap up (below): remember
+    ; where the cursor is so @done can put it back.  Compacting only moves
+    ; the text AFTER the cursor, so its address stays good.
+    lda GAP_START
+    sta SAVE_CUR
+    lda GAP_START+1
+    sta SAVE_CUR+1
+    lda CURSOR_ROW
+    sta SAVE_ROW
+
     ; ---- Compact gap so content is contiguous ----
     jsr compact_gap                 ; TXT_PTR = one-past-end of content
 
@@ -570,27 +581,47 @@ do_save_file:
     jsr save_redetokenize
 
 @done:
+    jsr save_restore_cursor         ; every exit: saved, failed or cancelled
     jsr render_status
     jsr render_viewport
     jsr draw_cursor
     rts
 
 ; ----------------------------------------------------------------------------
+; save_restore_cursor — put the cursor back where it was before the save
+; closed the gap (SAVE_CUR / SAVE_ROW, set at do_save_file), on the same
+; screen row.  Every path through do_save_file left the gap at the END of
+; the text, so F5 — even a cancelled one — moved the cursor there; in a
+; text file the screen still showed it in the old place and the next key
+; typed at the end of the document.
+; A BASIC save rebuilds the text (MODTOK, MODDET), so there the position
+; is the same offset into the listing — the same spot unless something
+; ahead of it changed length ('?' comes back as PRINT).  If the document
+; is now shorter than that offset, the cursor stays at its end.
+; Clobbers: A, X, Y, TXT_PTR, TMP.
+; ----------------------------------------------------------------------------
+
+save_restore_cursor:
+@slide:
+    lda SAVE_CUR                    ; gap still right of the old cursor?
+    cmp GAP_START
+    lda SAVE_CUR+1
+    sbc GAP_START+1
+    bcs @placed
+    jsr cursor_left
+    jmp @slide
+@placed:
+    lda SAVE_ROW
+    jmp anchor_cursor_row           ; tail call: TOP_LINE, CURSOR_ROW/COL
+
+; ----------------------------------------------------------------------------
 ; save_redetokenize — after a BASIC save attempt (successful or failed), run
-; MODDET to restore work_buf to plain text, preserving viewport/cursor state
-; across the module call.  IO_END_LO/HI and IO_SCRATCH are free by the time
-; this runs — the write is finished or abandoned.
+; MODDET to restore work_buf to plain text.  do_save_file's exit puts the
+; cursor and the viewport back (save_restore_cursor).
 ; On return: GAP_START set from MOD_NEW_END, GAP_END = work_buf_end (moddet).
 ; ----------------------------------------------------------------------------
 
 save_redetokenize:
-    lda TOP_LINE
-    sta IO_END_LO
-    lda TOP_LINE+1
-    sta IO_END_HI
-    lda CURSOR_ROW
-    sta IO_SCRATCH
-
     jsr load_run_moddet
     bcc @text_back
     ; The text did not come back (MODDET missing from the program disk;
@@ -606,14 +637,7 @@ save_redetokenize:
     sta IS_BASIC
     sta FNAME_LEN
 @text_back:
-
-    lda IO_END_LO
-    sta TOP_LINE
-    lda IO_END_HI
-    sta TOP_LINE+1
-    lda IO_SCRATCH
-    sta CURSOR_ROW
-    jmp ensure_cursor_visible       ; tail call
+    rts
 
 ; ============================================================================
 ; load_run_moddet — auto-detokenize work_buf after loading a BASIC PRG.
@@ -950,9 +974,15 @@ draw_filename_prompt:
     jmp @inp
 
 @try_char:
+    ; Printable PETSCII only ($20-$7F, $A0-$FF): an F-key or a colour code
+    ; ($80-$9F) used to go into the name.
     cmp #$20
     bcc @inp
-    ldy FNAME_LEN
+    cmp #$80
+    bcc :+
+    cmp #$A0
+    bcc @inp
+:   ldy FNAME_LEN
     cpy #PROMPT_MAX_LEN
     beq @inp
     sta FNAME_BUF,y
@@ -965,6 +995,7 @@ draw_filename_prompt:
 
 @confirm:
     ldy FNAME_LEN
+    beq @inp                        ; no name yet: RETURN does nothing
     lda #$20
     sta STATUS_ROW + PROMPT_NAME_COL,y
     clc

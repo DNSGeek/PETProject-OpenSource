@@ -62,6 +62,8 @@ DST_PTR          = ZP_PTR3      ; 16-bit destination ptr  (+1 = hi)
 TMP              = ZP_SCRATCH+0 ; scratch lo              (+1 = hi)
 TMP2             = ZP_SCRATCH+2 ; number lo               (TMP2+1 = hi)
 TMP3             = ZP_SCRATCH+4 ; table ptr lo            (TMP3+1 = hi)
+REN_POS          = ZP_PTR0      ; pass 2: next table entry a line header
+                                ; may claim (see process_line)
 
 ; ============================================================================
 ; PRG load address comes from the linker config (MAIN start) and must
@@ -90,23 +92,16 @@ modren_entry:
     ; Save the ZP_SCRATCH block and ZP_PTR2 / ZP_PTR3
     zp_save ZP_SAVE
 
-    ; Copy MOD parameters into local state
-    lda MOD_BUF_LO
-    sta REN_BUF_LO
-    lda MOD_BUF_HI
-    sta REN_BUF_HI
+    ; Copy the one MOD parameter that changes (pass 2 moves REN_GAP to
+    ; switch the gap warp off).  The buffer bounds and the gap end are only
+    ; ever read, straight from the parameter block: REN_BUF / REN_GAP_END /
+    ; REN_END are names for it (see the equates at the BSS), which is what
+    ; pays for the line-header code in process_line — this module has only
+    ; a few bytes to spare.
     lda MOD_GAP_START_LO
     sta REN_GAP_LO
     lda MOD_GAP_START_HI
     sta REN_GAP_HI
-    lda MOD_GAP_END_LO
-    sta REN_GAP_END_LO
-    lda MOD_GAP_END_HI
-    sta REN_GAP_END_HI
-    lda MOD_BUF_END_LO
-    sta REN_END_LO
-    lda MOD_BUF_END_HI
-    sta REN_END_HI
 
     ; Initialise renumber state
     lda #REN_DEFAULT_START_LO
@@ -304,6 +299,10 @@ pass2:
 ; rewrite — one pass over the staged source, SRC→DST (writes unless REN_DRY).
 ; ============================================================================
 rewrite:
+    lda #<REN_TABLE             ; line headers claim entries from the top
+    sta REN_POS
+    lda #>REN_TABLE
+    sta REN_POS+1
     lda REN_STAG_LO
     sta SRC_PTR
     lda REN_STAG_HI
@@ -495,7 +494,40 @@ process_line:
     cmp #PET_9+1
     bcs @body
     jsr parse_line_number       ; TMP2+1:TMP2 = old number
+    ; The line's own number comes from the table BY POSITION: pass 1 made
+    ; the entries in line order, so the next unclaimed one is this line's,
+    ; and it carries this line's old number.  Looking the header up by old
+    ; number, as references are, gave every line that shares a number the
+    ; FIRST such line's new number — "10, 10, 20" came out "10, 10, 30",
+    ; and a renumber is how one gets rid of duplicates.  If the next entry
+    ; is for some other number, pass 1 skipped this line (no space after
+    ; the number, or 64000 and up): fall back to the lookup, as before.
+    ; (Past the last entry the compare reads unwritten table bytes; a
+    ; chance match there would cost one skipped line a wrong number.)
+    ldy #0
+    lda (REN_POS),y
+    cmp TMP2
+    bne @lookup
+    iny
+    lda (REN_POS),y
+    cmp TMP2+1
+    bne @lookup
+    iny
+    lda (REN_POS),y             ; new number lo
+    sta TMP2
+    iny
+    lda (REN_POS),y             ; new number hi
+    sta TMP2+1
+    lda REN_POS                 ; claim it
+    clc
+    adc #4
+    sta REN_POS
+    bcc @write
+    inc REN_POS+1
+    bne @write                  ; (always)
+@lookup:
     jsr find_mapping            ; TMP2+1:TMP2 = new number (unchanged if absent)
+@write:
     jsr write_number
 @body:
     ; Process rest of line with keyword/string/REM awareness
@@ -1351,20 +1383,20 @@ store_entry:
 ; ============================================================================
 ; BSS — allocated in module RAM after code, not stored in PRG.
 ; Total: ~1960 bytes code + ~60 bytes state + 2048 bytes table; the C128
-; build (bigger: far-access calls) ends ~12 bytes short of its $1000 limit
-; (module_c128.cfg), the C64 build ~40 bytes short of $FFE (module.cfg).
+; build (bigger: far-access calls) ends 8 bytes short of its $1000 limit
+; (module_c128.cfg), the C64 build 36 bytes short of $FFE (module.cfg).
 ; ============================================================================
 .segment "BSS"
 
 ZP_SAVE:         .res ZP_SAVE_LEN
-REN_BUF_LO:      .res 1
-REN_BUF_HI:      .res 1
+REN_BUF_LO       = MOD_BUF_LO       ; read-only: the parameter block itself
+REN_BUF_HI       = MOD_BUF_HI
+REN_GAP_END_LO   = MOD_GAP_END_LO
+REN_GAP_END_HI   = MOD_GAP_END_HI
+REN_END_LO       = MOD_BUF_END_LO
+REN_END_HI       = MOD_BUF_END_HI
 REN_GAP_LO:      .res 1
 REN_GAP_HI:      .res 1
-REN_GAP_END_LO:  .res 1
-REN_GAP_END_HI:  .res 1
-REN_END_LO:      .res 1
-REN_END_HI:      .res 1
 REN_CUR_LO:      .res 1
 REN_CUR_HI:      .res 1
 REN_STEP_LO:     .res 1

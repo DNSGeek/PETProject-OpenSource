@@ -740,6 +740,44 @@ def main():
     expect_output(m, bytes.fromhex("00c0 a902 60"), "clean build replaces the file")
     print("ok: a failed assembly leaves the previous output file alone")
 
+    # 25. A value that does not fit where it is going is a VALUE ERROR, not
+    #     its low byte or low word: one-byte operands and .byte items, hex
+    #     literals over 4 digits, decimals over 65535.  Nothing is written.
+    for stmt in (
+        " lda #$1234",
+        " lda #300",
+        " .byte 1,300",
+        " lda ($1234),y",
+        " lda ($1234,x)",
+        " .word $12345",
+        " .word 70000",
+    ):
+        m = assemble("*=$C000\n" + stmt.upper() + "\n")
+        expect_error(m, "VALUE ERROR", stmt, line=2)
+        assert m.output is None, f"{stmt!r}: output written"
+    src = "*=$C000\n lda #255\n lda #<far\n lda #>far\n .byte 255\n .word 65535,$ffff\nfar: rts\n"
+    expect_output(
+        assemble(src.upper()),
+        bytes.fromhex("00c0 a9ff a90b a9c0 ff ffff ffff 60"),
+        "values at the top of their range",
+    )
+    print("ok: out-of-range values are errors, not truncated")
+
+    # 26. SHIFT+letter ($C1-$DA) is the keyboard's other case: mnemonics,
+    #     labels, index registers and hex digits accept it like $41-$5A.
+    def shifted(text):
+        return "".join(chr(ord(c) | 0x80) if c.isalpha() else c for c in text.upper())
+
+    src = "*=$C000\n" + shifted("start: lda #$ff\n sta $d020,x\n jmp start\n")
+    expect_output(
+        assemble(src),
+        bytes.fromhex("00c0 a9ff 9d20d0 4c00c0"),
+        "shifted source",
+    )
+    src = "*=$C000\n" + shifted("loop:") + " NOP\n JMP LOOP\n"
+    expect_output(assemble(src), bytes.fromhex("00c0 ea 4c00c0"), "label case folds")
+    print("ok: shifted letters assemble like unshifted ones")
+
     print("\nall include tests passed")
 
 

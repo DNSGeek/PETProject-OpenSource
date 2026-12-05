@@ -907,14 +907,7 @@ parse_mnemonic:
     beq @err
     cmp #' '
     beq @err
-    ; Convert lowercase PETSCII (a-z = $61-$7A) to uppercase (A-Z = $41-$5A)
-    cmp #$61
-    bcc @not_lower
-    cmp #$7B
-    bcs @not_lower
-    sec
-    sbc #$20                    ; lowercase ? uppercase
-@not_lower:
+    jsr upcase_a                ; either lowercase encoding -> A-Z
     ; Now accept A-Z only
     cmp #'A'
     bcc @err
@@ -1176,11 +1169,9 @@ parse_operand:
     bcc :+
     jmp @err
     :
-    ; Force to 1 byte
     lda #MODE_IMM
     sta ASM_MODE
-    clc
-    rts
+    jmp need_byte               ; "#$1234" is an error, not "#$34"
 
 @not_imm:
     ; '(' ? IND, IZX, or IZY
@@ -1212,8 +1203,7 @@ parse_operand:
     jsr src_advance             ; consume ')'
     lda #MODE_IZX
     sta ASM_MODE
-    clc
-    rts
+    jmp need_byte               ; the pointer is a zero-page address
 @not_izx:
     ; (val) or (val),Y
     cmp #')'
@@ -1233,8 +1223,7 @@ parse_operand:
     jsr src_advance             ; consume 'Y'
     lda #MODE_IZY
     sta ASM_MODE
-    clc
-    rts
+    jmp need_byte               ; the pointer is a zero-page address
 @ind_abs:
     ; (val) ? IND (absolute indirect, JMP only)
     lda #MODE_IND
@@ -1445,6 +1434,27 @@ parse_expr_base:
     rts
 
 ; ============================================================================
+; need_byte  -  the value just parsed (TMP/TMP+1) is going into ONE byte: an
+; immediate operand, a (zp,X) / (zp),Y pointer, a .byte item.  C=0 if it
+; fits.  If not, VALUE ERROR is recorded and C=1 — the old code emitted the
+; low byte and said nothing.  Pass 1 lets everything through: a label not
+; yet defined is a 16-bit placeholder there (parse_label_ref); the verify
+; pass sees the real value, before any output is written.  Clobbers A, Y.
+; ============================================================================
+
+need_byte:
+    lda TMP+1
+    beq @fits
+    lda ASM_PASS
+    beq @fits
+    jsr set_err_value
+    sec
+    rts
+@fits:
+    clc
+    rts
+
+; ============================================================================
 ; parse_number  -  parse $hex or decimal literal ? TMP/TMP+1. C=1 on error.
 ; ============================================================================
 
@@ -1487,14 +1497,19 @@ parse_hex:
 @done_hex:
     cpx #0
     beq @err                    ; no digits at all
+    cpx #5
+    bcs @too_big                ; more than 4 digits: over 16 bits
     clc
     rts
+@too_big:
+    jsr set_err_value           ; ("$12345" used to wrap to $2345)
 @err:
     sec
     rts
 
 ; hex_digit: A=char ? C=1 if not hex, C=0 and A=nibble if hex
 hex_digit:
+    jsr upcase_a                ; a-f in either lowercase encoding
     cmp #'0'
     bcc @not_hex
     cmp #'9'+1
@@ -1541,16 +1556,21 @@ parse_decimal:
     ; value >= ~1024 parsed to garbage: ".word 53280" miscompiled.)
     ; Scratch is ASM_MUL, NOT TMP2: parse_expr keeps the base of a
     ; "label+N" expression in TMP2 across this routine.
+    ; A carry out of any step means the number is past 65535: VALUE
+    ; ERROR, where it used to wrap ("70000" assembled as 4464).
     asl TMP
     rol TMP+1                   ; TMP*2
+    bcs @too_big
     lda TMP
     sta ASM_MUL_LO
     lda TMP+1
     sta ASM_MUL_HI              ; save TMP*2 for the sum
     asl TMP
     rol TMP+1                   ; TMP*4
+    bcs @too_big
     asl TMP
     rol TMP+1                   ; TMP*8
+    bcs @too_big
     lda TMP
     clc
     adc ASM_MUL_LO
@@ -1558,12 +1578,14 @@ parse_decimal:
     lda TMP+1
     adc ASM_MUL_HI
     sta TMP+1                   ; TMP*10
+    bcs @too_big
     pla                         ; digit
     clc
     adc TMP
     sta TMP
     bcc :+
     inc TMP+1
+    beq @too_big2
 :
     jsr src_advance
     inx
@@ -1573,6 +1595,10 @@ parse_decimal:
     beq @err
     clc
     rts
+@too_big:
+    pla                         ; the digit
+@too_big2:
+    jsr set_err_value
 @err:
     sec
     rts
@@ -1689,6 +1715,10 @@ parse_directive:
     bcc :+
     jmp @err
     :
+    jsr need_byte               ; ".byte 300" is an error, not 44
+    bcc :+
+    rts                         ; (VALUE ERROR recorded)
+:
     lda TMP
     jsr emit_byte               ; (pass 1: only notes the position)
     bcc :+
@@ -2570,18 +2600,29 @@ skip_to_next_line:
 @file_done:
     rts
 
-; upcase_a: if A is lowercase PETSCII (a-z), convert to uppercase. Preserves flags except N/Z.
+; upcase_a: fold a letter to $41-$5A.  PETSCII has two more encodings for
+; one: $61-$7A (what an ASCII conversion leaves) and $C1-$DA (SHIFT+letter,
+; which is how the keyboard produces the other case).  The second was
+; missing, so a mnemonic, label or hex digit typed with SHIFT was rejected.
+; Any other byte comes back unchanged.  Clobbers flags.
 upcase_a:
     cmp #$61
     bcc @done
     cmp #$7B
-    bcs @done
-    sec
-    sbc #$20
+    bcs @shifted
+    sbc #$1F                    ; C=0 here: $61-$7A - $20
 @done:
     rts
+@shifted:
+    cmp #$C1
+    bcc @done
+    cmp #$DB
+    bcs @done
+    and #$7F                    ; $C1-$DA -> $41-$5A
+    rts
 
-; is_alnum_or_under: A=char ? C=1 if A-Z, a-z, 0-9, or _. Does NOT modify A.
+; is_alnum_or_under: A=char ? C=1 if A-Z, a-z (either lowercase encoding,
+; see upcase_a), 0-9, or _. Does NOT modify A.
 is_alnum_or_under:
     cmp #'A'
     bcc @try_lower
@@ -2600,6 +2641,11 @@ is_alnum_or_under:
 @try_under:
     cmp #'_'
     beq @yes
+    cmp #$C1                    ; SHIFT+letter, $C1-$DA
+    bcc @no
+    cmp #$DB
+    bcc @yes
+@no:
     clc
     rts
 @yes:

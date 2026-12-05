@@ -444,6 +444,28 @@ def test_renumber():
     check(st == 0x02 and out == expected, "renumber: cursor mid-buffer (split gap)")
 
 
+def test_renumber_duplicates():
+    # A line's own number is assigned by position, so lines that share a
+    # number (or are out of order) each get the next one; references still
+    # go to the first line that had the old number.
+    st, out, _ = run_module("modren", b"10 PRINT\r10 PRINT\r20 GOTO 10\r20 END\r")
+    check(
+        st == 0x02 and out == b"10 PRINT\r20 PRINT\r30 GOTO 10\r40 END\r",
+        "renumber: duplicate line numbers come out distinct",
+    )
+    st, out, _ = run_module("modren", b"10 A=1\r20 B=2\r15 C=3\r20 GOTO 15\r")
+    check(
+        st == 0x02 and out == b"10 A=1\r20 B=2\r30 C=3\r40 GOTO 30\r",
+        "renumber: out-of-order lines are numbered in sequence",
+    )
+    # a line pass 1 skips (no space after its number) keeps the old lookup
+    st, out, _ = run_module("modren", b"5 REM\r7PRINT\r7 GOTO 5\r")
+    check(
+        st == 0x02 and out == b"10 REM\r20PRINT\r20 GOTO 10\r",
+        "renumber: a line without a space after its number still maps",
+    )
+
+
 def test_renumber_overtake_guard():
     lines = b"".join(b"%d GOTO %d\r" % (i, i) for i in range(1, 400))
     pre, post = lines[: len(lines) // 2], lines[len(lines) // 2 :]
@@ -606,6 +628,7 @@ def main():
     test_tokenize_page_boundaries()
     test_script_then_extended_keyword()
     test_renumber()
+    test_renumber_duplicates()
     test_renumber_overtake_guard()
     test_search_replace()
     test_disassemble_short_tail()

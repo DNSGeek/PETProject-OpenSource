@@ -35,7 +35,7 @@ The 6502 processor inside your Commodore 64 only understands raw numbers — byt
 
 The **assembler** is the program that translates your assembly source text into those raw bytes and saves them as a `.PRG` file you can load and run.
 
-PETProject's assembler supports the complete standard 6502 instruction set. It is a **two-pass assembler**: it reads your source twice. On the first pass it collects all your label names and their addresses; on the second pass it uses those addresses to emit the correct machine code. This means you can freely refer to a label before you define it.
+PETProject's assembler supports the complete standard 6502 instruction set. It is a **two-pass assembler**: it reads your source twice. On the first pass it collects all your label names and their addresses; on the second pass it uses those addresses to emit the correct machine code. This means you can freely refer to a label before you define it. The second pass runs once without writing anything, so an error such as an undefined label is reported before the output file is touched: a failed assembly never replaces the program from your last good one.
 
 ---
 

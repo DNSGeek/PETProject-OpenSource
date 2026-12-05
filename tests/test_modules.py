@@ -6,7 +6,7 @@ Runs the real assembled C64 modules (build/*.prg) on an emulated 6502
 parameter block at $0212, editor gap pointers in zero page $02-$05.
 
 Covers MODTOK/MODDET (tokenize + detokenize round trip, REM/DATA literals,
-overflow restore), MODREN (ON...GOTO lists, a split gap, the in-place
+overflow restore, streaming a listing too big to hold next to its tokens), MODREN (ON...GOTO lists, a split gap, the in-place
 overtake guard), MODSFR (find / find next / replace / delete, case
 folding, the gap-full guard), driven by a scripted GETIN key queue,
 MODSCT (the script tokenizer; REU DMA emulated on writes to $DF01), and
@@ -164,11 +164,53 @@ def test_tokenize_round_trip():
 
 def test_tokenize_overflow_restores_text():
     src = b"".join(b'%d A$="XYZ"\r' % i for i in range(10, 400, 10))
-    end = BUF + len(src) + 30  # too little room for text + output
+    end = BUF + len(src) + 2  # no room even for a streamed output
     st, _, mem = run_module("modtok", src, buf_end=end)
     check(
         st == 0x01 and bytes(mem[BUF : BUF + len(src)]) == src,
         "modtok overflow fails and restores the text exactly",
+    )
+    # 30 bytes free is too little for text + tokens side by side, but
+    # enough for a stream: the save must go through and come back intact
+    end = BUF + len(src) + 30
+    st, out, _ = run_module("modtok", src, buf_end=end)
+    st2, back, _ = run_module("moddet", out, buf_end=end) if st == 0x02 else (0, b"", 0)
+    check(
+        st == 0x02 and st2 == 0x02 and back == src,
+        "modtok streams when text + tokens exceed the buffer",
+    )
+
+
+def test_tokenize_large_program():
+    # A listing bigger than half the buffer: text + tokens can't sit side
+    # by side, so MODTOK has to stream over the source it has consumed.
+    # (Such a program loaded fine and then could never be saved.)
+    line = b'%d PRINT"HELLO WORLD";A$:GOSUB 1000:IF X=1 THEN GOTO 20\r'
+    src = b"".join(line % i for i in range(10, 3600, 10))
+    assert len(src) > 20000
+    st, out, _ = run_module("modtok", src)
+    st_ref, ref, _ = run_module("modtok", src, buf_end=0xBF00)  # roomy: no stream
+    check(
+        st == 0x02 and st_ref == 0x02 and out == ref,
+        "a 20K listing tokenizes, byte for byte as with room to spare",
+    )
+    st, back, _ = run_module("moddet", out)
+    check(st == 0x02 and back == src, "and detokenizes back to the same text")
+    # '?' grows to PRINT on the way back: with the buffer nearly full the
+    # listing would no longer fit, so the save is refused up front and
+    # the text is left alone (not saved and then lost).
+    src = b"".join(b"%d ?A:?B:?C\r" % i for i in range(1, 300))
+    end = BUF + len(src) + 100
+    st, _, mem = run_module("modtok", src, buf_end=end)
+    check(
+        st == 0x01 and bytes(mem[BUF : BUF + len(src)]) == src,
+        "a save whose listing could not be restored is refused, text intact",
+    )
+    st, out, _ = run_module("modtok", src, buf_end=end + 4000)
+    st2, back, _ = run_module("moddet", out, buf_end=end + 4000)
+    check(
+        st == 0x02 and st2 == 0x02 and back == src.replace(b"?", b"PRINT"),
+        "and goes through once there is room for the longer listing",
     )
 
 
@@ -557,6 +599,7 @@ def main():
             sys.exit(f"build/{name}.prg not found — run: bash make_petproject.sh")
     test_tokenize_round_trip()
     test_tokenize_overflow_restores_text()
+    test_tokenize_large_program()
     test_every_keyword()
     test_extended_keywords_only_as_statements()
     test_shifted_abbreviations()

@@ -62,12 +62,13 @@ OVFLAG          = ZP_OVFLAG     ; staging overflow flag ($FF = overflowed)
 BASIC_START     = $0801
 ; STREAMING MODEL (no staging buffer): the source text is first relocated
 ; to the TOP of work_buf with a descending copy, then tokenized forward
-; with output written from MOD_BUF up.  Output must stay strictly below
-; the relocated input (reloc_lo/hi); on violation the original text is
-; restored exactly from the untouched relocated copy and the module
-; errors out.  This replaces the old 3 KB module-RAM staging buffer and
-; its copy-back — capacity is now "text + tokenized output <= 24 KB"
-; (roughly a 13 KB source) instead of ~2.9 KB of output.
+; with output written from MOD_BUF up.  While text + tokens fit the
+; buffer side by side, output stays strictly below the relocated input
+; (reloc_lo/hi) and a failure restores the text from that untouched copy.
+; A bigger listing is tokenized as a true stream over the source already
+; consumed, after a dry run has shown it will fit — see "Tokenize" in
+; tokenize.  Capacity is the buffer itself: the listing, and the listing
+; MODDET makes of the result ('?' comes back as PRINT), must fit in it.
 
 ; PRG load address comes from the linker config (MAIN start) and must
 ; agree with layout.inc, which the module loader in modules.asm uses.
@@ -147,7 +148,107 @@ tokenize:
     jmp @reloc_byte             ; Y = 0: the whole page, $FF down to $00
 @reloc_done:
 
-    ; ---- Stream: read from the relocated copy, write from MOD_BUF ----
+    ; ---- Tokenize ----
+    ; Mode 0 (fast): output must stay below the relocated copy's START,
+    ; so the copy is never touched and a failure can put the text back.
+    ; That only fits while text + tokens <= buffer (a listing of roughly
+    ; 14 KB): past it, a program that loaded fine could not be saved.
+    ;
+    ; So when mode 0 runs out of room the copy is still intact, and the
+    ; program is tokenized again as a stream: output only has to stay
+    ; below the READ pointer, overwriting source that has already been
+    ; consumed.  A stream cannot be undone, so it is rehearsed first:
+    ;   mode 1 (dry)    same walk and the same bounds check, nothing written
+    ;   mode 2 (stream) the real thing, only after the rehearsal passed
+    ; Either way the save path detokenizes the result again afterwards
+    ; (MODDET, also a stream), so the pass also proves that listing will
+    ; fit on the way back (rt_fits).  Anything that fails ends in @restore
+    ; with the text exactly as it was.
+    lda #0
+    sta tok_mode
+    jsr tok_pass
+    lda OVFLAG
+    bne @stream
+    jsr rt_fits
+    bcs @success
+    bcc @restore                ; (always)
+@stream:
+    inc tok_mode                ; 1 = dry run
+    jsr tok_pass
+    lda OVFLAG
+    bne @restore
+    jsr rt_fits
+    bcc @restore
+    inc tok_mode                ; 2 = stream for real
+    jsr tok_pass
+    lda OVFLAG
+    beq @success
+    jmp @bad                    ; (unreachable: the dry run passed)
+
+@restore:
+    ; Restore text: ascending copy [reloc..MOD_BUF_END) -> MOD_BUF.
+    ; Moving DOWN in memory, so the forward copy is overlap-safe.  Page-
+    ; wise with Y as the index: whole pages first, then the partial top
+    ; page, each from offset $00 up — strictly ascending throughout.
+    lda MOD_BUF_END_LO
+    sec
+    sbc reloc_lo
+    sta TMP16                   ; bytes in the partial top page
+    lda MOD_BUF_END_HI
+    sbc reloc_hi
+    tax                         ; whole pages
+    lda reloc_lo
+    sta LINK_PTR
+    lda reloc_hi
+    sta LINK_PTR+1
+    lda MOD_BUF_LO
+    sta BASIC_ADDR
+    lda MOD_BUF_HI
+    sta BASIC_ADDR+1
+    ldy #0
+    txa
+    beq @rst_tail
+@rst_page:
+    buf_lda LINK_PTR
+    buf_sta BASIC_ADDR
+    iny
+    bne @rst_page
+    inc LINK_PTR+1
+    inc BASIC_ADDR+1
+    dex
+    bne @rst_page
+@rst_tail:
+    cpy TMP16
+    beq @rst_done
+    buf_lda LINK_PTR
+    buf_sta BASIC_ADDR
+    iny
+    bne @rst_tail               ; always taken (Y < TMP16 <= $FF)
+@rst_done:
+    jmp @bad                    ; text restored — report the error
+
+@success:
+    lda DST_PTR
+    sta MOD_NEW_END_LO
+    lda DST_PTR+1
+    sta MOD_NEW_END_HI
+    lda #$02
+    sta MOD_STATUS
+    rts
+
+@bad:
+    lda #$01
+    sta MOD_STATUS
+    rts
+
+; ============================================================================
+; tok_pass — one walk over the relocated source in the current tok_mode.
+; Sets OVFLAG if the output ran out of room; on return DST_PTR is one past
+; the output (counted, not written, in the dry run) and rt_max holds the
+; round-trip high-water mark (see rt_add).
+; ============================================================================
+
+tok_pass:
     lda reloc_lo
     sta SRC_PTR
     lda reloc_hi
@@ -158,6 +259,10 @@ tokenize:
     sta DST_PTR+1
     lda #0
     sta OVFLAG
+    sta rt_d
+    sta rt_d+1
+    sta rt_max
+    sta rt_max+1
 
     lda #$01
     jsr emit_byte
@@ -174,6 +279,12 @@ tokenize:
 ; ============================================================================
 
 @line_loop:
+    ; Out of room: nothing more can be emitted, and the caller only looks
+    ; at OVFLAG — don't walk the rest of the source for nothing.
+    lda OVFLAG
+    beq :+
+    rts
+:
     ; Source is the relocated copy, which ends exactly at MOD_BUF_END.
     lda SRC_PTR
     cmp MOD_BUF_END_LO
@@ -268,6 +379,22 @@ tokenize:
     bcc :+
     inc BASIC_ADDR+1
 :
+    ; Round trip: MODDET reads these 4 bytes and writes the line number
+    ; in decimal plus one space.
+    ldx #4                      ; index into rt_pow10: 10000, 1000, 100, 10
+@rt_digits:
+    lda LINENO
+    cmp rt_pow10_lo-1,x
+    lda LINENO+1
+    sbc rt_pow10_hi-1,x
+    bcs @rt_have                ; LINENO >= this power: X+1 digits
+    dex
+    bne @rt_digits
+@rt_have:
+    txa                         ; digits - 1 (0..4)
+    sec
+    sbc #2                      ; (digits + 1 space) - 4 bytes read
+    jsr rt_add
 
     lda #0
     sta IN_STRING
@@ -339,6 +466,8 @@ tokenize:
     lda #$99                    ; PRINT token
     jsr emit_byte
     jsr inc_basic_addr
+    lda #4                      ; round trip: 1 token byte -> "PRINT"
+    jsr rt_add
     jmp @token_loop
 @not_qmark:
 
@@ -361,7 +490,12 @@ tokenize:
 :   stx at_stmt
     jsr emit_byte
     jsr inc_basic_addr
-    jmp @token_loop
+    ldx kw_full                 ; round trip: 1 token byte -> the whole
+    dex                         ; keyword, even when it was abbreviated
+    beq :+
+    txa
+    jsr rt_add
+:   jmp @token_loop
 
 @literal:
     ldy #0
@@ -409,70 +543,7 @@ tokenize:
 @all_done:
     lda #0
     jsr emit_byte
-    jsr emit_byte               ; $00 $00 end-of-program
-
-    ; Output was written in place, so on success there is nothing to copy.
-    ; On overflow (output met the relocated source) the tokenized result is
-    ; truncated AND the low part of the original text was overwritten — but
-    ; the relocated copy above the collision point was never touched, so
-    ; the user's text can be restored exactly.
-    lda OVFLAG
-    beq @success
-
-    ; Restore text: ascending copy [reloc..MOD_BUF_END) -> MOD_BUF.
-    ; Moving DOWN in memory, so the forward copy is overlap-safe.  Page-
-    ; wise with Y as the index: whole pages first, then the partial top
-    ; page, each from offset $00 up — strictly ascending throughout.
-    lda MOD_BUF_END_LO
-    sec
-    sbc reloc_lo
-    sta TMP16                   ; bytes in the partial top page
-    lda MOD_BUF_END_HI
-    sbc reloc_hi
-    tax                         ; whole pages
-    lda reloc_lo
-    sta LINK_PTR
-    lda reloc_hi
-    sta LINK_PTR+1
-    lda MOD_BUF_LO
-    sta BASIC_ADDR
-    lda MOD_BUF_HI
-    sta BASIC_ADDR+1
-    ldy #0
-    txa
-    beq @rst_tail
-@rst_page:
-    buf_lda LINK_PTR
-    buf_sta BASIC_ADDR
-    iny
-    bne @rst_page
-    inc LINK_PTR+1
-    inc BASIC_ADDR+1
-    dex
-    bne @rst_page
-@rst_tail:
-    cpy TMP16
-    beq @rst_done
-    buf_lda LINK_PTR
-    buf_sta BASIC_ADDR
-    iny
-    bne @rst_tail               ; always taken (Y < TMP16 <= $FF)
-@rst_done:
-    jmp @bad                    ; text restored — report the error
-
-@success:
-    lda DST_PTR
-    sta MOD_NEW_END_LO
-    lda DST_PTR+1
-    sta MOD_NEW_END_HI
-    lda #$02
-    sta MOD_STATUS
-    rts
-
-@bad:
-    lda #$01
-    sta MOD_STATUS
-    rts
+    jmp emit_byte               ; $00 $00 end-of-program (tail call)
 
 ; ============================================================================
 ; try_keyword — longest-first keyword match at SRC_PTR.
@@ -584,6 +655,8 @@ try_keyword:
     bne @kw_full_match          ; always
 
 @op_hit:
+    lda #1
+    sta kw_full                 ; an operator is one char either way
     lda kw_op_tokens,x
     sta KW_TOKEN
     jsr inc_src_ptr             ; consume the operator char
@@ -594,7 +667,15 @@ try_keyword:
 @kw_full_match:
     ; Keyword chars occupy offsets 1..Y, so Y = keyword length (1..255,
     ; never 0): advance SRC_PTR past them in one add.
-    tya
+    ; kw_full = the keyword's whole length — more than Y when the source
+    ; abbreviated it — found by walking on to the entry's bit-7 final char.
+    sty kw_len
+:   lda (TMP16),y
+    bmi :+
+    iny
+    bne :-
+:   sty kw_full
+    lda kw_len
     clc
     adc SRC_PTR
     sta SRC_PTR
@@ -625,9 +706,22 @@ inc_basic_addr:
 ; ============================================================================
 
 emit_byte:
-    ; Output must stay strictly BELOW the relocated source text.  On
-    ; violation the byte is dropped, OVFLAG is set, and @all_done restores
-    ; the original text from the (never overwritten) relocated copy.
+    ; Output must stay strictly BELOW its ceiling: the START of the
+    ; relocated source in mode 0 (the copy stays whole), the READ pointer
+    ; in the stream modes (only consumed source is overwritten).  On
+    ; violation the byte is dropped and OVFLAG is set.  The dry run does
+    ; everything except the store.  Clobbers Y only.
+    ldy tok_mode
+    beq @fixed
+    ldy DST_PTR+1
+    cpy SRC_PTR+1
+    bcc @ok
+    bne @overflow
+    ldy DST_PTR
+    cpy SRC_PTR
+    bcs @overflow
+    bcc @ok                     ; (always)
+@fixed:
     ldy DST_PTR+1
     cpy reloc_hi
     bcc @ok
@@ -636,8 +730,12 @@ emit_byte:
     cpy reloc_lo
     bcs @overflow
 @ok:
+    ldy tok_mode
+    dey
+    beq @count                  ; dry run: count the byte, don't store it
     ldy #0
     buf_sta DST_PTR
+@count:
     inc DST_PTR
     bne :+
     inc DST_PTR+1
@@ -646,6 +744,70 @@ emit_byte:
     ldy #$FF
     sty OVFLAG
     rts
+
+; ============================================================================
+; rt_add — round-trip bookkeeping.  After the save the editor runs MODDET
+; over this output to get the text back; MODDET is a stream too (listing
+; written from the bottom, tokens read from a copy at the top), and it
+; fails if the listing ever catches up with the unread tokens.  rt_d is
+; (listing bytes MODDET has written) - (token bytes it has read) at this
+; point of the program; it only moves at a line header and at a keyword
+; token, where A = the signed change.  rt_max is its high-water mark.
+; Clobbers A, Y.
+; ============================================================================
+
+rt_add:
+    ldy #0
+    cmp #$80
+    bcc :+
+    dey                         ; sign-extend a negative change
+:   clc
+    adc rt_d
+    sta rt_d
+    tya
+    adc rt_d+1
+    sta rt_d+1
+    lda rt_max                  ; signed 16-bit: rt_max >= rt_d ?
+    cmp rt_d
+    lda rt_max+1
+    sbc rt_d+1
+    bvc :+
+    eor #$80
+:   bpl @keep
+    lda rt_d
+    sta rt_max
+    lda rt_d+1
+    sta rt_max+1
+@keep:
+    rts
+
+; ============================================================================
+; rt_fits — C=1 if MODDET can turn this output back into text in the same
+; buffer: high-water mark + output size <= buffer size (2 bytes stricter
+; than MODDET's own check).  Checked as rt_max + DST_PTR <= MOD_BUF_END.
+; Clobbers A, TMP16.
+; ============================================================================
+
+rt_fits:
+    lda rt_max
+    clc
+    adc DST_PTR
+    sta TMP16
+    lda rt_max+1
+    adc DST_PTR+1
+    bcs @no                     ; past $FFFF: certainly not
+    sta TMP16+1
+    lda MOD_BUF_END_LO
+    cmp TMP16
+    lda MOD_BUF_END_HI
+    sbc TMP16+1                 ; C=1 if MOD_BUF_END >= the sum
+    rts
+@no:
+    clc
+    rts
+
+rt_pow10_lo: .lobytes 10, 100, 1000, 10000
+rt_pow10_hi: .hibytes 10, 100, 1000, 10000
 
 ; ============================================================================
 ; patch_link — back-patch the current line's link word with BASIC_ADDR.
@@ -657,6 +819,9 @@ emit_byte:
 patch_link:
     lda OVFLAG
     bne @skip
+    ldy tok_mode
+    dey
+    beq @skip                   ; dry run: nothing was written
     ldy #0
     lda BASIC_ADDR
     buf_sta LINK_PTR
@@ -686,6 +851,17 @@ at_stmt:
     .byte 0
 kw_len:
     .byte 0
+kw_full:                        ; whole length of the keyword just matched
+    .byte 0
+
+; tok_mode — 0 fast, 1 dry run, 2 stream (see tokenize); rt_d / rt_max —
+; round-trip bookkeeping (see rt_add)
+tok_mode:
+    .byte 0
+rt_d:
+    .word 0
+rt_max:
+    .word 0
 
 ; reloc — start of the relocated source text at the top of work_buf
 ; (= MOD_BUF_END - text length); the output's hard ceiling.

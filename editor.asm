@@ -669,6 +669,22 @@ do_new_file:
     jsr dirty_prompt            ; C=1 → cancelled (STOP, or the save didn't happen)
     bcs @done
 @clear:
+    jsr new_file_reset
+    jsr ensure_cursor_visible
+    jsr render_viewport
+    jsr draw_cursor
+    jsr modal_exit              ; restore idle status bar (render_status)
+@done:
+    rts
+
+; ============================================================================
+; new_file_reset — make the document an empty, unnamed, clean new file.
+; State only: the caller redraws.  Also where a load ends up when the file
+; turned out to be unusable after the old buffer was already overwritten.
+; Clobbers: A, X.
+; ============================================================================
+
+new_file_reset:
     ; Reset gap buffer to empty
     ldx #<work_buf
     lda #>work_buf
@@ -683,17 +699,11 @@ do_new_file:
     sta CURSOR_ROW
     sta CURSOR_COL
     ; Reset file state
-    lda #0
     sta IS_DIRTY
     sta FNAME_LEN               ; blank filename for next save prompt
     lda #$FF
     sta IS_NEW_FILE
     sta IS_BASIC
-    jsr ensure_cursor_visible
-    jsr render_viewport
-    jsr draw_cursor
-    jsr modal_exit              ; restore idle status bar (render_status)
-@done:
     rts
 
 new_dirty_text:

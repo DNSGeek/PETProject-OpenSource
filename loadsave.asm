@@ -229,7 +229,16 @@ load_body:
     lda BUF_PTR
     cmp #<work_buf_end
     bcc @read_loop
-    jmp @read_done              ; buffer full — truncate
+    ; Buffer full and the file is still coming (the drive flags EOF WITH
+    ; the last byte, which goes through @read_eof_with_byte instead).
+    ; Loading the first 24 K as if it were the file left a clean, named
+    ; document whose next save replaced the original with the stump:
+    ; say so, and keep what arrived as an unnamed, unsaved document.
+    jsr CLRCHN
+    lda #IO_LA
+    jsr CLOSE
+    jsr show_too_big
+    jmp @partial
 
 @read_eof_with_byte:
     pla                         ; restore final byte
@@ -270,15 +279,23 @@ load_body:
     lda #$FF
     sta IS_BASIC
     jsr load_run_moddet     ; detokenizes work_buf in place; sets GAP from MOD_NEW_END
-    jmp @load_viewport
+    bcc @load_viewport
+    ; No listing: MODDET could not be loaded (the module loader has said
+    ; so), or the listing does not fit the buffer.  The buffer holds token
+    ; bytes or half a listing — showing that as a BASIC document under the
+    ; file's name invited a save that tokenized garbage over the original.
+    ; The file on disk is untouched; start an empty document instead.
+    lda MOD_STATUS
+    cmp #$01
+    bne :+
+    jsr show_too_big        ; MODDET ran out of room
+:   jsr new_file_reset
+    jmp @done
 
 @not_basic:
-    ; Detect binary PRG vs text: a text assembly source file always starts
-    ; with a printable character (>= $20). A binary PRG's first byte is the
-    ; lo byte of the load address — common values ($00, $01) are all < $20.
-    lda work_buf
-    cmp #$20
-    bcs @load_viewport      ; >= $20 → printable → text file, skip MODDIS
+    ; Detect binary PRG vs text from the first two bytes (load_is_binary).
+    jsr load_is_binary
+    bcc @load_viewport      ; text file, skip MODDIS
 
     ; Binary PRG: run MODDIS to disassemble into assembly source text.
     jsr load_run_moddis
@@ -575,6 +592,20 @@ save_redetokenize:
     sta IO_SCRATCH
 
     jsr load_run_moddet
+    bcc @text_back
+    ; The text did not come back (MODDET missing from the program disk;
+    ; MODTOK has already checked that the listing fits).  The buffer still
+    ; holds the tokenized program.
+    lda IS_DIRTY
+    bne :+
+    jmp new_file_reset      ; it was saved: start empty rather than show tokens
+:   ; The save failed too, so these bytes are the only copy.  Keep them as
+    ; an unnamed raw document: saved as it stands (answer N to "BASIC?")
+    ; it is the tokenized PRG.
+    lda #0
+    sta IS_BASIC
+    sta FNAME_LEN
+@text_back:
 
     lda IO_END_LO
     sta TOP_LINE
@@ -588,27 +619,32 @@ save_redetokenize:
 ; load_run_moddet — auto-detokenize work_buf after loading a BASIC PRG.
 ;
 ; Populates the module parameter block and calls MODDET (module index 0).
-; On return: GAP_START set from MOD_NEW_END, GAP_END = work_buf_end.
-; Clobbers: A, X, Y, LPTR, FNAME_BUF, FNAME_LEN, MOD_* params.
+; On return: C=0 and GAP_START set from MOD_NEW_END, GAP_END = work_buf_end;
+; or C=1 if there is no listing (MOD_STATUS says why: $01 = MODDET ran out
+; of room, anything else = it never ran).  The gap is then left where the
+; caller put it — it used to be moved to BUF_PTR, which on the save path
+; is not the content end at all — and the caller decides what the buffer
+; is now.
+; Clobbers: A, X, Y, LPTR, MOD_* params.
 ; ============================================================================
 
 load_run_moddet:
     ldx #4                          ; module index 4 = MODDET (hidden module)
     jsr run_module_by_index
-    ; On return MOD_STATUS should be $02 (buffer replaced).
-    ; If not, something went badly wrong — treat buffer as plain text.
     lda MOD_STATUS
     cmp #$02
-    bne @plain                      ; fall back to treating whole buf as text
+    bne @failed
 
     ; Set gap from detokenized content end
     ldx MOD_NEW_END_LO
     lda MOD_NEW_END_HI
-    jmp gap_at_xa                   ; tail call
+    jsr gap_at_xa
+    clc
+    rts
 
-@plain:
-    ; Fallback: use BUF_PTR as content end (set by read loop)
-    jmp gap_at_buf_ptr              ; tail call
+@failed:
+    sec
+    rts
 
 ; ============================================================================
 ; load_run_moddis — disassemble binary content in work_buf to assembly source.
@@ -623,6 +659,11 @@ load_run_moddet:
 load_run_moddis:
     ldx #1                          ; module index 1 = MODDIS
     jsr run_module_by_index
+    ; Either way the buffer is no longer the file's own bytes as text —
+    ; forget the name, so F5 can't put a listing over the binary just by
+    ; accepting the name the save prompt would offer.
+    lda #0
+    sta FNAME_LEN
     lda MOD_STATUS
     cmp #$02
     bne @moddis_plain
@@ -966,16 +1007,22 @@ prompt_draw_name:
 ; show_io_error — "I/O ERROR" on status row ~1.5 s.
 ; ============================================================================
 
+show_too_big:                       ; "FILE TOO LARGE", same display
+    ldx #too_big_text - io_error_text
+    bne show_msg_x                  ; (always)
 show_io_error:
+    ldx #0
+show_msg_x:
     ldy #0
 @wr:
-    lda io_error_text,y
+    lda io_error_text,x
     beq @wait
     sta STATUS_ROW,y
     lda #2
     sta COLOR,y
+    inx
     iny
-    jmp @wr
+    bne @wr                         ; (always)
 @wait:
     lda JIFFY_LO
     clc
@@ -989,6 +1036,57 @@ show_io_error:
 
 io_error_text:
     .byte $09,$2F,$0F,$20,$05,$12,$12,$0F,$12,$20, 0
+too_big_text:
+    ; "FILE TOO LARGE" padded to cover a "LOAD: " prompt and its 16-char name
+    .byte $06,$09,$0C,$05,$20,$14,$0F,$0F,$20,$0C,$01,$12,$07,$05
+    .byte $20,$20,$20,$20,$20,$20,$20,$20, 0
+
+; ============================================================================
+; load_is_binary — C=1 if the bytes just loaded to work_buf..BUF_PTR start
+; with a PRG load address rather than text.
+;
+; Text the editor saves holds printable PETSCII and CR, nothing else, so a
+; control byte other than CR ($00-$1F, $80-$9F) in either of the first two
+; positions means a load address.  The old test was "first byte < $20",
+; which took a document that starts with an empty line (CR) for a binary
+; and disassembled it.  Looking at both bytes also catches a binary whose
+; address has a printable lo byte ($0820, $8040, ...).
+; Clobbers: A, X.
+; ============================================================================
+
+load_is_binary:
+    lda BUF_PTR
+    sec
+    sbc #<work_buf
+    tax                             ; X = length, if under 256
+    lda BUF_PTR+1
+    sbc #>work_buf
+    beq :+
+    ldx #2                          ; 256 bytes or more: both are there
+:   cpx #1
+    bcc @done                       ; empty file: text (C=0)
+    lda work_buf
+    jsr @is_ctl
+    bcs @done
+    cpx #2
+    bcc @done                       ; one byte, and it was text (C=0)
+    lda work_buf+1
+@is_ctl:
+    cmp #PET_CR
+    beq @text
+    cmp #$20
+    bcc @bin
+    cmp #$80
+    bcc @text
+    cmp #$A0
+    bcs @text
+@bin:
+    sec
+    rts
+@text:
+    clc
+@done:
+    rts
 
 ; ============================================================================
 ; drive_error — read the drive's error channel after a write.

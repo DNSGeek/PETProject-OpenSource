@@ -415,25 +415,44 @@ main_loop:
 @try_crsr_rt2:
 
     ; ---- Cursor movement ----
+    ; Right from the end of a line lands on the next row, and left from
+    ; the start of one on the row above: the same thing cursor down and
+    ; up do to the window (@went_down / @went_up), so neither works the
+    ; row out from the top of the screen. At the end or the start of the
+    ; text there is nowhere to go.
     cmp #KEY_CRSR_RT
     bne @try_lt
     jsr move_begin
-    jsr at_line_end                ; C=1: the move leaves this line (or EOF)
-    php
+    jsr at_line_end                ; C=1: at a line's end, or the text's
+    bcc @rt_go
+    lda GAP_END
+    cmp #<work_buf_end
+    bne :+
+    lda GAP_END+1
+    cmp #>work_buf_end
+    beq @moved_in_line             ; the end of the text
+:   jsr cursor_right
+    jmp @went_down
+@rt_go:
     jsr cursor_right
-    plp
-    bcc @moved_in_line
-    jmp @moved
+    jmp @moved_in_line
 @try_lt:
     cmp #KEY_CRSR_LT
     bne @try_dn
     jsr move_begin
-    jsr at_line_start              ; C=1: the move leaves this line (or BOF)
-    php
+    jsr at_line_start              ; C=1: at a line's start, or the text's
+    bcc @lt_go
+    lda GAP_START
+    cmp #<work_buf
+    bne :+
+    lda GAP_START+1
+    cmp #>work_buf
+    beq @moved_in_line             ; the start of the text
+:   jsr cursor_left
+    jmp @went_up
+@lt_go:
     jsr cursor_left
-    plp
-    bcc @moved_in_line
-    jmp @moved
+    ; fall through
 @moved_in_line:
     ; The cursor is still on its line: its row and the viewport's top line
     ; cannot have changed, so only the column is worked out again. The full
@@ -457,6 +476,7 @@ main_loop:
     jsr move_begin
     jsr cursor_down                ; C=1: the cursor is on the next line
     bcc @moved_in_line             ; last line: it went to the line's end
+@went_down:
     lda CURSOR_ROW
     cmp #CONTENT_ROWS-1
     bcs @off_bottom
@@ -484,6 +504,7 @@ main_loop:
     jsr move_begin
     jsr cursor_up                  ; C=1: the cursor is on the previous line
     bcc @moved_in_line             ; first line: it went to the line's start
+@went_up:
     lda CURSOR_ROW
     beq @off_top
     dec CURSOR_ROW
@@ -505,25 +526,106 @@ main_loop:
 
     ; ---- Text input ----
 @try_return:
+    ; RETURN adds a line under the cursor's. The rows below it move down
+    ; one (scroll_rows_down) and two rows are drawn, the line that was
+    ; split and the new one, instead of all 24. On the bottom row the
+    ; window moves down a line instead, as it does for cursor down.
     cmp #$0D                       ; RETURN — insert newline
     bne @try_del
+    lda LEFT_COL
+    sta FP_LEFT_SAVE
+    lda GAP_START                  ; did the CR go in? (the buffer may be full)
+    pha
+    lda GAP_START+1
+    pha
     jsr insert_return
+    pla
+    tax
+    pla
+    cmp GAP_START
+    bne @ret_new
+    cpx GAP_START+1
+    bne @ret_new
+    jmp main_loop                  ; no: nothing changed (BUFFER FULL is next)
+@ret_new:
     lda #$FF
     sta IS_DIRTY
-    jmp @moved_render
+    ldx CURSOR_ROW
+    cpx #CONTENT_ROWS-1
+    bcs @ret_bottom
+    inx
+    jsr scroll_rows_down           ; the rows under the cursor's make room
+    inc CURSOR_ROW
+    bne @ret_draw                  ; (always)
+@ret_bottom:
+    ; TOP_LINE := the line after it; its CR is a screenful before the
+    ; cursor, so this cannot run into the gap.
+    ldy #0
+:   lda (TOP_LINE),y
+    inc TOP_LINE
+    bne :+
+    inc TOP_LINE+1
+:   cmp #PET_CR
+    bne :--
+    jsr scroll_text_up
+@ret_draw:
+    jsr ensure_cursor_col
+    lda LEFT_COL
+    cmp FP_LEFT_SAVE
+    beq :+
+    jmp @moved_full                ; the window moved sideways: draw it all
+:   jsr render_cursor_rows         ; the row above the cursor's, and its own
+    jsr draw_cursor
+    jmp main_loop
+
 @try_del:
     cmp #$14                       ; INST/DEL — backspace
     bne @try_ctrl_l
     lda LEFT_COL
     sta FP_LEFT_SAVE
-    jsr at_line_start              ; C=1: deleting a CR joins two lines (or BOF)
-    php
+    jsr at_line_start              ; C=1: at the start of a line (or of the text)
+    bcs @del_cr
     jsr do_backspace
     lda #$FF
     sta IS_DIRTY
-    plp
-    bcc @edited_in_line            ; same one-row repaint as a printable insert
-    jmp @moved_render
+    jmp @edited_in_line            ; same one-row repaint as a printable insert
+@del_cr:
+    lda GAP_START
+    cmp #<work_buf
+    bne @del_join
+    lda GAP_START+1
+    cmp #>work_buf
+    bne @del_join
+    jmp main_loop                  ; start of the text: nothing to delete
+@del_join:
+    ; DEL at the start of a line joins it to the one above. The rows below
+    ; move up one (scroll_rows_up) and two rows are drawn: the joined line
+    ; and the line that comes into view at the bottom.
+    jsr do_backspace
+    lda #$FF
+    sta IS_DIRTY
+    ldx CURSOR_ROW
+    beq @join_top
+    jsr scroll_rows_up
+    dec CURSOR_ROW
+    jsr ensure_cursor_col
+    lda LEFT_COL
+    cmp FP_LEFT_SAVE
+    beq :+
+    jmp @moved_full
+:   jsr render_cursor_row
+    jsr render_bottom_row
+    jsr draw_cursor
+    jmp main_loop
+@join_top:
+    ; The line above was off the top of the window: it is the top line
+    ; now, and the rows under it show what they did.
+    jsr line_start_of_cursor
+    lda TXT_PTR
+    sta TOP_LINE
+    lda TXT_PTR+1
+    sta TOP_LINE+1
+    jmp @edited_in_line
 @try_ctrl_l:
     cmp #KEY_CTRL_L                 ; CTRL+L — force full screen redraw
     bne @try_ctrl_r
@@ -606,15 +708,6 @@ main_loop:
     jsr draw_cursor
     jmp main_loop
 
-; Unconditional full-render path for content-changing or always-scrolling keys
-; (RETURN, a DEL that joins two lines, page up/down). These don't go through
-; move_begin, so the scroll-detection snapshot isn't valid for them; they
-; always repaint fully.
-@moved_render:
-    jsr ensure_cursor_visible
-    jsr render_viewport
-    jsr draw_cursor
-    jmp main_loop
 
 @no_key:
     ; Blink only if SETTING_BLINK is non-zero.
@@ -667,12 +760,43 @@ main_loop:
     jmp main_loop
 
 @do_page_up:
+    ; Wherever the cursor lands, @moved works the window out: a cursor
+    ; above it makes its own line the top one, which costs next to nothing.
+    jsr move_begin
     jsr page_up
-    jmp @moved_render
+    jmp @moved
 
 @do_page_down:
-    jsr page_down
-    jmp @moved_render
+    ; The cursor's new row is its old one plus the lines it moved. Inside
+    ; the window nothing but the cursor changes. Below it, the window moves
+    ; down just far enough to put the cursor on the last row: TOP_LINE goes
+    ; forward by the difference, a line at a time. (Finding that row from
+    ; scratch walks back over everything between the two, about 90K cycles.)
+    jsr move_begin
+    jsr page_down                  ; RV_ROWS = lines the cursor went down
+    lda CURSOR_ROW
+    clc
+    adc RV_ROWS
+    cmp #CONTENT_ROWS
+    bcs :+
+    sta CURSOR_ROW
+    jmp @moved_in_line
+:   sbc #CONTENT_ROWS-1            ; (C=1) lines for the window to move
+    tax
+@pg_line:
+    ldy #0                         ; TOP_LINE := the line after it
+:   lda (TOP_LINE),y
+    inc TOP_LINE
+    bne :+
+    inc TOP_LINE+1
+:   cmp #PET_CR
+    bne :--
+    dex
+    bne @pg_line
+    lda #CONTENT_ROWS-1
+    sta CURSOR_ROW
+    jsr ensure_cursor_col
+    jmp @cmoved_full
 
 @quit:
 @check_is_dirty:
@@ -1809,18 +1933,21 @@ LINE_MAX = 255                     ; columns kept per line (see fetch_line)
 ; ============================================================================
 
 render_cursor_row:
-    ; BUF_PTR = start of the cursor's logical line.
     jsr line_start_of_cursor       ; -> TXT_PTR = line start
+    ldx CURSOR_ROW
+    inx                            ; (content row N is screen row N+1)
+    ldy #1                         ; render exactly one row
+    ; fall through
+
+; render_rows — draw Y rows, starting with the line at TXT_PTR on screen
+; row X (1..24).
+render_rows:
     lda TXT_PTR
     sta BUF_PTR
     lda TXT_PTR+1
     sta BUF_PTR+1
     jsr buf_ptr_warp               ; warp if line start sits at the gap
-
-    ; SCREEN_PTR = CONTENT_TOP + CURSOR_ROW * COLS, via the row table
-    ; (content row N is screen row N+1)
-    ldx CURSOR_ROW
-    inx
+render_rows_at_buf:                ; ...the line at BUF_PTR, already warped
     lda row40_lo,x
     clc
     adc #<SCREEN
@@ -1828,8 +1955,90 @@ render_cursor_row:
     lda row40_hi,x
     adc #>SCREEN
     sta SCREEN_PTR+1
-    ldx #1                         ; render exactly one row
-    bne rv_row_loop                ; (always)
+    tya
+    tax
+    jmp rv_row_loop
+
+; ============================================================================
+; render_cursor_rows — repaint the row above the cursor's and the cursor's
+; own: the two lines a RETURN leaves where one was. The cursor must not be
+; on the first line of the text, nor on content row 0.
+; ============================================================================
+render_cursor_rows:
+    jsr line_start_of_cursor       ; TXT_PTR = just past the CR above
+    lda TXT_PTR
+    bne :+
+    dec TXT_PTR+1
+:   dec TXT_PTR                    ; onto that CR
+    jsr line_start_back            ; TXT_PTR = start of the line it ends
+    ldx CURSOR_ROW                 ; the content row above = this screen row
+    ldy #2
+    bne render_rows                ; (always)
+
+; ============================================================================
+; render_bottom_row — repaint the last content row, for a line that has
+; just come into view there (rows moved up under the cursor). The cursor
+; must be above that row.
+; ============================================================================
+render_bottom_row:
+    lda GAP_END                    ; the text from the cursor on
+    sta BUF_PTR
+    lda GAP_END+1
+    sta BUF_PTR+1
+    lda #CONTENT_ROWS-1
+    sec
+    sbc CURSOR_ROW
+    tax                            ; lines from the cursor's down to that row
+    jsr skip_lines_fwd             ; BUF_PTR = its line, or the end of the text
+    ldx #CONTENT_ROWS
+    ldy #1
+    bne render_rows_at_buf         ; (always)
+
+; ============================================================================
+; skip_lines_fwd — move BUF_PTR, which is in the text after the gap, past
+; X line ends (X >= 1).
+; Out: C=0, BUF_PTR = the first byte after the Xth CR (work_buf_end if the
+;      text ends with it); or C=1, BUF_PTR = work_buf_end: the text ended
+;      before that.
+; The spare byte at work_buf_end gets a CR to stop the scan, so the loop
+; tests nothing but the character.
+; Clobbers A, X, Y.
+; ============================================================================
+skip_lines_fwd:
+    lda #PET_CR
+    sta work_buf_end
+    ldy #0
+@ch:
+    lda (BUF_PTR),y
+    iny
+    bne :+
+    inc BUF_PTR+1
+:   cmp #PET_CR
+    bne @ch
+    tya                            ; BUF_PTR += Y: just past the CR
+    clc
+    adc BUF_PTR
+    sta BUF_PTR
+    bcc :+
+    inc BUF_PTR+1
+:   ldy #0
+    lda BUF_PTR                    ; past work_buf_end? then it was the stop byte
+    cmp #<(work_buf_end + 1)
+    bne @real
+    lda BUF_PTR+1
+    cmp #>(work_buf_end + 1)
+    bne @real
+    lda #<work_buf_end
+    sta BUF_PTR
+    lda #>work_buf_end
+    sta BUF_PTR+1
+    sec
+    rts
+@real:
+    dex
+    bne @ch
+    clc
+    rts
 
 ; ============================================================================
 ; render_viewport — redraw rows 1..24 from TOP_LINE / LEFT_COL
@@ -1992,6 +2201,77 @@ scroll_text_down:
     .endrepeat
     rts
 .assert SCROLL_BYTES > 768 && SCROLL_BYTES <= 1024, error, "scroll_text_*: sized for a 23-row move"
+
+; ============================================================================
+; scroll_rows_down — content rows X..22 move down one row, to X+1..23
+; scroll_rows_up   — content rows X+1..23 move up one row, to X..22
+; X = 0..23; with 23 nothing moves. Screen and color RAM both. The row left
+; stale (row X going down, row 23 going up) is the caller's to draw.
+; A RETURN or a DEL that joins two lines costs this copy, about 1.2K cycles
+; for each row that moves, and two rows drawn.
+; Clobbers A, X, Y, SCREEN_PTR, CLR_PTR, RV_SCR (= TXT_PTR), RV_CLR, RV_ROWS.
+; ============================================================================
+
+scroll_rows_down:
+    stx RV_ROWS                    ; the topmost row that moves
+    ldx #CONTENT_ROWS-2            ; from the lowest one that does, upwards
+@row:
+    cpx RV_ROWS
+    bcc @done
+    jsr scroll_row_ptrs
+    ldy #COLS-1
+:   lda (SCREEN_PTR),y
+    sta (RV_SCR),y
+    lda (CLR_PTR),y
+    sta (RV_CLR),y
+    dey
+    bpl :-
+    dex
+    bpl @row
+@done:
+    rts
+
+scroll_rows_up:
+@row:
+    cpx #CONTENT_ROWS-1
+    bcs @done
+    jsr scroll_row_ptrs
+    ldy #COLS-1
+:   lda (RV_SCR),y
+    sta (SCREEN_PTR),y
+    lda (RV_CLR),y
+    sta (CLR_PTR),y
+    dey
+    bpl :-
+    inx
+    bne @row                       ; (always)
+@done:
+    rts
+
+; scroll_row_ptrs — for content row X (0..22): SCREEN_PTR / CLR_PTR = that
+; row in screen and color RAM, RV_SCR / RV_CLR = the row below it.
+; Color RAM is $D400 above screen RAM: same low byte. Preserves X.
+scroll_row_ptrs:
+    lda row40_lo+1,x
+    sta SCREEN_PTR
+    sta CLR_PTR
+    lda row40_hi+1,x
+    clc
+    adc #>SCREEN
+    sta SCREEN_PTR+1
+    adc #>(COLOR - SCREEN)         ; (C=0)
+    sta CLR_PTR+1
+    lda row40_lo+2,x
+    sta RV_SCR
+    sta RV_CLR
+    lda row40_hi+2,x
+    clc
+    adc #>SCREEN
+    sta RV_SCR+1
+    adc #>(COLOR - SCREEN)
+    sta RV_CLR+1
+    rts
+.assert <SCREEN = 0 && <COLOR = 0, error, "scroll_row_ptrs: screen and color RAM must be page-aligned"
 
 ; ============================================================================
 ; fetch_line — copy the line at BUF_PTR into LINE_BUF.
@@ -2259,6 +2539,10 @@ line_start_of_cursor:
     sta TXT_PTR
     lda GAP_START+1
     sta TXT_PTR+1
+; line_start_back — the same walk from TXT_PTR, anywhere in the text before
+; the gap: back to just after the nearest CR at a lower address, or to the
+; start of the text. From a line's own CR that is the start of that line.
+line_start_back:
 @back:
     lda TXT_PTR                   ; at BOF? -> line starts at work_buf
     cmp #<work_buf
@@ -2416,28 +2700,213 @@ cursor_up:
     rts
 
 ; ============================================================================
-; page_down — move cursor CONTENT_ROWS lines forward (page down).
-; Uses TMP+1 as loop counter; cursor_down only touches TMP (lo), so safe.
+; page_down — move the cursor CONTENT_ROWS lines forward, to the goal
+; column (goal_col) of that line; to the end of the text if there are
+; fewer lines than that below it. RV_ROWS = the lines it moved.
+; page_up   — CONTENT_ROWS lines backward; to the start of the text if
+; there are fewer above.
+;
+; Each finds where the cursor is going and then moves the gap there in one
+; block (gap_right_to_buf / gap_left_to_txt). They used to be 24 calls of
+; cursor_down / cursor_up, which carry the gap along a character at a
+; time: about 70K cycles down and 240K up for a screenful of BASIC.
 ; ============================================================================
 page_down:
-    lda #CONTENT_ROWS
-    sta TMP+1
-@loop:
-    jsr cursor_down
-    dec TMP+1
-    bne @loop
-    rts
+    jsr goal_col                   ; COL_SAVE = the column to aim for
+    lda GAP_END
+    sta BUF_PTR
+    lda GAP_END+1
+    sta BUF_PTR+1
+    ldx #CONTENT_ROWS
+    jsr skip_lines_fwd             ; BUF_PTR = that line's start
+    php
+    stx RV_ROWS                    ; RV_ROWS = lines moved: CONTENT_ROWS less
+    lda #CONTENT_ROWS              ; the ones that were not there
+    sec
+    sbc RV_ROWS
+    sta RV_ROWS
+    plp
+    bcs @move                      ; the text ended first: go to its end
+    ; Along the line to the goal column, or to its end: a CR, or the stop
+    ; byte skip_lines_fwd left at work_buf_end.
+    ldy #0
+:   cpy COL_SAVE
+    beq :+
+    lda (BUF_PTR),y
+    cmp #PET_CR
+    beq :+
+    iny
+    bne :-
+:   tya
+    clc
+    adc BUF_PTR
+    sta BUF_PTR
+    bcc @move
+    inc BUF_PTR+1
+@move:
+    jmp gap_right_to_buf
+
+page_up:
+    jsr goal_col
+    lda GAP_START
+    sta TXT_PTR
+    lda GAP_START+1
+    sta TXT_PTR+1
+    ; Back over CONTENT_ROWS + 1 CRs: the first one ends the line above the
+    ; cursor's, the last one the line above the line wanted.
+    ldx #CONTENT_ROWS + 1
+@back:
+    lda TXT_PTR
+    cmp #<work_buf
+    bne :+
+    lda TXT_PTR+1
+    cmp #>work_buf
+    beq @bof
+:   lda TXT_PTR                    ; TXT_PTR--
+    bne :+
+    dec TXT_PTR+1
+:   dec TXT_PTR
+    ldy #0
+    lda (TXT_PTR),y
+    cmp #PET_CR
+    bne @back
+    dex
+    bne @back
+    inc TXT_PTR                    ; past that CR: the start of the line
+    bne @col
+    inc TXT_PTR+1
+    bne @col                       ; (always)
+@bof:
+    ; The start of the text came first. With one CR still to find, the
+    ; first line is exactly CONTENT_ROWS lines up: go to its goal column.
+    ; With more, there are fewer lines than that: go to the very start.
+    cpx #1
+    bne @move
+@col:
+    ; Along the line to the goal column or its CR. (The line is above the
+    ; cursor's, so it has one.)
+    ldy #0
+:   cpy COL_SAVE
+    beq :+
+    lda (TXT_PTR),y
+    cmp #PET_CR
+    beq :+
+    iny
+    bne :-
+:   tya
+    clc
+    adc TXT_PTR
+    sta TXT_PTR
+    bcc @move
+    inc TXT_PTR+1
+@move:
+    jmp gap_left_to_txt
 
 ; ============================================================================
-; page_up — move cursor CONTENT_ROWS lines backward (page up).
+; gap_right_to_buf — move the cursor forward to BUF_PTR, an address in the
+; text after the gap (GAP_END..work_buf_end): the bytes between go to the
+; front of the gap, and GAP_END = BUF_PTR.
+; gap_left_to_txt  — move the cursor back to TXT_PTR, an address in the
+; text before the gap (work_buf..GAP_START): the bytes between go to the
+; back of the gap, and GAP_START = TXT_PTR.
+;
+; The bytes are copied a page at a time through GAP_START and GAP_END
+; themselves, 16 cycles each. The copy runs toward the gap's far side, so
+; it is safe when the stretch moved is longer than the gap is wide.
+; Clobbers A, X, Y, TMP.
 ; ============================================================================
-page_up:
-    lda #CONTENT_ROWS
-    sta TMP+1
-@loop:
-    jsr cursor_up
-    dec TMP+1
-    bne @loop
+gap_right_to_buf:
+    sec                            ; TMP / X = bytes to move: lo / pages
+    lda BUF_PTR
+    sbc GAP_END
+    sta TMP
+    lda BUF_PTR+1
+    sbc GAP_END+1
+    tax
+    ldy #0
+    cpx #0
+    beq @rest
+@page:                             ; whole pages, upwards
+    lda (GAP_END),y
+    sta (GAP_START),y
+    iny
+    bne @page
+    inc GAP_END+1
+    inc GAP_START+1
+    dex
+    bne @page
+@rest:
+    cpy TMP
+    beq @done
+    lda (GAP_END),y
+    sta (GAP_START),y
+    iny
+    bne @rest                      ; (always: TMP is under 256)
+@done:
+    tya                            ; both pointers on by the last part
+    clc
+    adc GAP_START
+    sta GAP_START
+    bcc :+
+    inc GAP_START+1
+:   lda BUF_PTR
+    sta GAP_END
+    lda BUF_PTR+1
+    sta GAP_END+1
+    rts
+
+gap_left_to_txt:
+    sec                            ; TMP / X = bytes to move: lo / pages
+    lda GAP_START
+    sbc TXT_PTR
+    sta TMP
+    lda GAP_START+1
+    sbc TXT_PTR+1
+    tax
+    sec                            ; GAP_END -= that; GAP_START = TXT_PTR.
+    lda GAP_END                    ; The stretch to move is now at GAP_START
+    sbc TMP                        ; and goes to GAP_END.
+    sta GAP_END
+    txa
+    eor #$FF
+    adc GAP_END+1                  ; (GAP_END+1 - X - borrow)
+    sta GAP_END+1
+    lda TXT_PTR
+    sta GAP_START
+    lda TXT_PTR+1
+    sta GAP_START+1
+    ; Copy from the top down: step both pointers up X pages, take the
+    ; part page first, then each whole page under it.
+    txa
+    clc
+    adc GAP_START+1
+    sta GAP_START+1
+    txa
+    clc
+    adc GAP_END+1
+    sta GAP_END+1
+    ldy TMP
+    beq @pages
+@rest:
+    dey
+    lda (GAP_START),y
+    sta (GAP_END),y
+    cpy #0
+    bne @rest
+@pages:
+    cpx #0
+    beq @done
+    dec GAP_START+1
+    dec GAP_END+1
+@page:                             ; Y = 0 here: 255 down to 0
+    dey
+    lda (GAP_START),y
+    sta (GAP_END),y
+    cpy #0
+    bne @page
+    dex
+    bne @pages
+@done:
     rts
 
 ; ============================================================================

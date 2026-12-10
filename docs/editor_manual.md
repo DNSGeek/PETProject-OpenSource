@@ -43,6 +43,20 @@ If you attempt to do something destructive (new file, load file, quit) with unsa
 
 On long running tasks, the IDE will flash the top left character to let you know that it's working and not crashed.
 
+### What the status row tells you
+
+- **LOADING MODASM** (or another module name): the IDE is loading that module from the program disk. The row goes back to what it showed once the load is over.
+- **A drive message in red**, such as `62,FILE NOT FOUND,00,00` or `26,WRITE PROTECT ON,18,00`: a load or save failed, and this is the drive's own explanation. `I/O ERROR` appears instead when the drive does not answer or reports nothing wrong.
+- **BUFFER FULL**: there is no room left for what you typed, and it was not inserted. Delete something, or split the file.
+
+### Moving up and down
+
+Cursor up, cursor down, page up and page down remember the column you started in. Passing through a shorter line moves the cursor to the end of that line, and it returns to the original column on the next line that is long enough. Any other key makes the cursor's current column the new one to keep.
+
+### BASIC programs from other machines
+
+F3 recognizes a BASIC program whatever address it was saved from: `$0801` on a C64, and also `$1C01` (C128), `$1001` (VIC-20, Plus/4) or `$0401` (PET). It is shown as a listing instead of being disassembled. Only BASIC 2.0 keywords are turned back into the right words; where a program uses the extra keywords of BASIC 3.5 or 7.0, the listing shows wrong words or stray characters. Saving writes a C64 program at `$0801`.
+
 ## PLEASE NOTE:
 
 Your experience will be much improved if you use a fastloader cartridge with this software.

@@ -91,6 +91,7 @@ class Editor:
         self.loads = []  # names passed to Kernal LOAD (module loads)
         self.fail_after = None  # a write fails once a file holds this many bytes
         self.status_rows = set()  # every distinct status-row text seen
+        self.drive_status = b"00, OK,00,00\r"  # the next read of channel 15
         self.st = 0
         self.lfs = (0, 0, 0)
         self.name = b""
@@ -111,8 +112,9 @@ class Editor:
         lfn, _, sa = self.lfs
         name = self.name
         ch = {"sa": sa, "name": name, "pos": 0, "missing": False, "data": b""}
-        if sa == 15:
-            ch["data"] = b"00, OK,00,00\r"
+        if sa == 15:  # the error channel: read once, then the drive is OK again
+            ch["data"] = self.drive_status
+            self.drive_status = b"00, OK,00,00\r"
         elif sa == 1:
             ch["name"] = name.split(b":", 1)[1] if name.startswith(b"@") else name
             ch["data"] = bytearray()
@@ -122,6 +124,7 @@ class Editor:
                 ch["data"] = self.files[base]
             else:
                 ch["missing"] = True
+                self.drive_status = b"62,FILE NOT FOUND,00,00\r"
         self.chan[lfn] = ch
         self.st = 0
 
@@ -138,6 +141,7 @@ class Editor:
     def _load(self):
         m, name = self.mpu, self.name.decode("latin1")
         self.loads.append(name)
+        self._note_status()  # what the row says while the module loads
         if name not in self.files:
             m.a = 4
             return False
@@ -768,6 +772,115 @@ def test_assembler_reports():
     )
 
 
+def test_drive_error_text():
+    ed = Editor()
+    ed.set_text(b"KEEP ME\r", basic=False, name=b"DOC", dirty=False)
+    ed.keys(load_keys(b"NOSUCH"))
+    check(
+        ed.saw("62,FILE NOT FOUND,00,00") and not ed.saw("I/O ERROR"),
+        "a failed load shows what the drive said",
+    )
+    check(
+        ed.text() == b"KEEP ME\r"
+        and ed.fname() == b"DOC"
+        and screen_text(ed.mem[0x400:0x428]).startswith("F3=LOAD"),
+        "the document and the status row are as they were",
+    )
+    # the drive refuses the file only when it is closed
+    ed = Editor()
+    ed.set_text(b"TEXT\r", basic=False, name=b"DOC")
+    ed.keys([KEY_F5])
+    ed.drive_status = b"26,WRITE PROTECT ON,18,00\r"
+    ed.keys([KEY_RETURN])
+    check(
+        ed.saw("26,WRITE PROTECT ON,18,00") and ed.flag("IS_DIRTY"),
+        "a save the drive refused shows why, and the document stays unsaved",
+    )
+    # a drive with nothing to report: the plain message
+    ed = Editor()
+    ed.set_text(b"TEXT\r", basic=False, name=b"DOC")
+    ed.fail_after = 2
+    ed.keys([KEY_F5, KEY_RETURN])
+    check(ed.saw("I/O ERROR"), "a write error the drive does not explain is I/O ERROR")
+
+
+def test_loading_indicator():
+    prog = bytes.fromhex("0108 0b08 0a00 99224849 2200 0000".replace(" ", ""))
+    ed = Editor({"PROG": prog})
+    ed.keys(load_keys(b"PROG"))
+    check(
+        ed.saw("LOADING MODDET") and ed.text() == b'10 PRINT"HI"\r',
+        "the status row names the module while it loads",
+    )
+    check(
+        screen_text(ed.mem[0x400:0x428]).startswith("F3=LOAD"),
+        "and is back to normal afterwards",
+    )
+
+
+def test_buffer_full():
+    ed = Editor()
+    full = b"A" * (WBE - WB - 1)
+    ed.place(full, len(full), basic=False)
+    ed.keys([ord("B")])
+    assert ed.text() == full + b"B" and not ed.saw("BUFFER FULL")
+    ed.keys([ord("C"), ord("D")])
+    check(
+        ed.saw("BUFFER FULL") and ed.text() == full + b"B",
+        "typing into a full buffer says BUFFER FULL and changes nothing",
+    )
+    check(
+        screen_text(ed.mem[0x400:0x428]).startswith("F3=LOAD"),
+        "and the status row comes back",
+    )
+    ed.keys([KEY_DEL, ord("E")])
+    check(ed.text() == full + b"E", "after a DEL there is room again")
+
+
+def test_sticky_column():
+    text = b"A LONG FIRST LINE\rAB\r\rTHE FOURTH LINE IS LONG TOO\r"
+    ed = Editor()
+    ed.place(text, 10, basic=False)
+
+    def col():
+        gs = ed.w16(SYM["GAP_START"]) - WB
+        return gs - (text.rfind(b"\r", 0, gs) + 1)
+
+    cols = []
+    for key in (KEY_DOWN, KEY_DOWN, KEY_DOWN, KEY_UP, KEY_UP, KEY_UP):
+        ed.keys([key])
+        cols.append(col())
+    check(
+        cols == [2, 0, 10, 0, 2, 10],
+        "cursor up and down come back to the column they started in",
+    )
+    ed.keys([KEY_DOWN, KEY_LEFT, KEY_DOWN, KEY_DOWN])
+    check(col() == 1, "any other key makes the cursor's own column the new goal")
+    ed.place(text, 10, basic=False)
+    ed.keys([KEY_F4])  # page down, through the short lines, to the last line
+    ed.keys([KEY_UP])
+    check(col() == 10, "page down keeps the column too")
+
+
+def test_basic_from_other_machines():
+    # 10 PRINT"HI" as a C128 saves it ($1C01), a VIC-20 ($1001), a PET ($0401)
+    for start in (0x1C01, 0x1001, 0x0401):
+        link = start + 10
+        prog = bytes([start & 0xFF, start >> 8, link & 0xFF, link >> 8])
+        prog += bytes.fromhex("0a00 99224849 2200 0000".replace(" ", ""))
+        ed = Editor({"PROG": prog})
+        ed.keys(load_keys(b"PROG"))
+        assert ed.text() == b'10 PRINT"HI"\r' and ed.flag("IS_BASIC"), hex(start)
+        assert ed.loads == ["MODDET"] and ed.files["PROG"] == prog
+    print("ok: a BASIC program saved at $1C01, $1001 or $0401 loads as a listing")
+    # machine code at an address ending in $01 is still machine code
+    for ml in ("01c0 a901 8d20d0 60", "0110 0b10 a9", "0120 0920 a9018d20d0 60 00"):
+        ed = Editor({"ML": bytes.fromhex(ml.replace(" ", ""))})
+        ed.keys(load_keys(b"ML"))
+        assert ed.loads == ["MODDIS"] and not ed.flag("IS_BASIC"), ml
+    print("ok: machine code at an address ending in $01 is still disassembled")
+
+
 def test_buffer_size():
     check(
         WBE == 0x9FFF and WBE - WB >= 27 * 1024,
@@ -916,6 +1029,11 @@ def main():
     test_module_picker_box()
     test_line_numbers_in_decimal()
     test_assembler_reports()
+    test_drive_error_text()
+    test_loading_indicator()
+    test_buffer_full()
+    test_sticky_column()
+    test_basic_from_other_machines()
     test_buffer_size()
     test_speed()
     test_save_reads_only()

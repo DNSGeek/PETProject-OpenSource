@@ -152,6 +152,8 @@ mod_fname_6: mod_name {$4D,$4F,$44,$53,$46,$52}  ; MODSFR
 mod_fname_7: mod_name {$4D,$4F,$44,$53,$43,$54}  ; MODSCT
 mod_fname_8: mod_name {$4D,$4F,$44,$53,$43,$52,$48}  ; MODSCRH (7 chars)
 mod_fname_9: mod_name {$4D,$4F,$44,$53,$43,$52}  ; MODSCR
+mod_fname_end:
+.assert mod_fname_end - mod_fname_0 < 256, error, "module file names: mod_show_loading indexes the block with X"
 
 .ifdef TARGET_C128
 ; Which modules may run at 2 MHz with the screen blanked (index order as
@@ -749,6 +751,11 @@ load_module:
     ; itself — only for execution.  No SEI/CLI dance, no bank fiddling.
     ; Any fastloader cartridge / JiffyDOS transparently accelerates LOAD.
 
+    ; A module takes seconds to load from a 1541: say what is going on.
+    ; The status row is put back as it was once the load is over, so a
+    ; prompt that was on it ("SAVE: NAME") is there again for the module.
+    jsr mod_show_loading
+
     ; ---- SETLFS: LA=MOD_LA, device=PROG_DRIVE, SA=1 (PRG header addr) ----
     ; Modules load from the drive the editor itself came from (init_settings
     ; records it), not a fixed 8: booting from drive 9 used to leave every
@@ -779,6 +786,9 @@ load_module:
 .endif
     lda #0
     jsr LOAD
+    php
+    jsr mod_hide_loading
+    plp
     bcc :+
     jsr mpop_show_load_error
     ; Mark the failure as already-reported: leaving MOD_STATUS at $FF made
@@ -788,6 +798,62 @@ load_module:
     sta MOD_STATUS
     sec
 :   rts
+
+; ----------------------------------------------------------------------------
+; mod_show_loading — keep the status row in STATUS_SAVE and write
+; "LOADING <file name>" on it, for module MOD_TMP.
+; mod_hide_loading — put the row back.
+; Both clobber A, X, Y; mod_show_loading also IO_SCRATCH.
+; ----------------------------------------------------------------------------
+mod_show_loading:
+    ldy #COLS - 1
+:   lda STATUS_ROW,y
+    sta STATUS_SAVE,y
+    lda COLOR,y
+    sta STATUS_SAVE + COLS,y
+    lda #DEFAULT_STATUS_COLOR
+    sta COLOR,y
+    lda #SCR_SPACE
+    sta STATUS_ROW,y
+    dey
+    bpl :-
+    iny                             ; Y = 0
+:   lda mod_loading_text,y
+    sta STATUS_ROW,y
+    iny
+    cpy #mod_loading_len
+    bne :-
+    ; The name: the file names are one block of under 256 bytes, so the
+    ; name's offset in it fits X.
+    ldx MOD_TMP
+    lda mod_fname_lens,x
+    sta IO_SCRATCH
+    lda mod_fname_lo,x
+    sec
+    sbc #<mod_fname_0
+    tax
+:   lda mod_fname_0,x
+    jsr petscii_to_screen
+    sta STATUS_ROW,y
+    inx
+    iny
+    dec IO_SCRATCH
+    bne :-
+    rts
+
+mod_hide_loading:
+    ldy #COLS - 1
+:   lda STATUS_SAVE,y
+    sta STATUS_ROW,y
+    lda STATUS_SAVE + COLS,y
+    sta COLOR,y
+    dey
+    bpl :-
+    rts
+
+mod_loading_text:
+    .byte $0C,$0F,$01,$04,$09,$0E,$07,$20       ; "LOADING "
+mod_loading_len = * - mod_loading_text
 
 ; ----------------------------------------------------------------------------
 ; run_sel_loaded — run the module load_module just loaded: fill the

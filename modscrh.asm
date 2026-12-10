@@ -69,6 +69,12 @@ KERNAL_CHRIN    = $FFCF
 KERNAL_CHROUT   = $FFD2
 KERNAL_LOAD     = $FFD5
 KERNAL_READST   = $FFB7
+KERNAL_GETIN    = $FFE4
+
+; ---- The screen, as the Kernal's editor keeps it ----
+SCR_HOME        = $0400   ; the top left cell of the screen
+SCR_PNTR        = $D3     ; cursor column
+SCR_TBLX        = $D6     ; cursor row
 
 ; ---- More BASIC ROM entries ----
 BASIC_PTRGET    = $B08B   ; parse variable name at TXTPTR, create if needed;
@@ -321,9 +327,40 @@ hnd_table:
 ; ============================================================================
 ; hnd_end_script — IMAIN handler (script ended normally).
 ; Restores original vectors, restores IDE RAM from REU, returns to module loader.
+;
+; First, if the script put anything on the screen, it stays there until a
+; key is pressed: the IDE's repaint used to wipe DIR, STATUS and PRINT
+; output the moment the script ended.
+;
+; "Anything on the screen" is judged from what is left of the screen
+; MODSCR cleared before the run: the top left cell is still blank, and the
+; cursor is at the start of row 0 (an error ended the script: nothing is
+; printed for that) or row 2 (BASIC has printed its READY.). A script
+; that printed nothing goes straight back, as it always did.
 ; ============================================================================
 
 hnd_end_script:
+    lda SCR_HOME
+    cmp #$20
+    bne @hold
+    lda SCR_PNTR
+    bne @hold
+    lda SCR_TBLX
+    cmp #3
+    bcc @back                   ; rows 0-2, column 0: nothing but READY.
+@hold:
+    lda SCR_PNTR
+    beq :+
+    lda #$0D                    ; the message gets a line of its own
+    jsr KERNAL_CHROUT
+:   lda #<msg_any_key
+    ldy #>msg_any_key
+    jsr hnd_print_strz
+:   jsr KERNAL_GETIN            ; drop what was typed while the script ran
+    bne :-
+:   jsr KERNAL_GETIN
+    beq :-
+@back:
     sei
 
     ; Restore original BASIC vectors
@@ -1207,15 +1244,8 @@ hnd_asm_resume:
 hnd_asm_fail:
     jsr hnd_restore_script_ram
 hnd_asm_err_out:
-    ; With ONERR set: branch immediately. Without it the script is about to
-    ; end and the IDE repaint would eat the message — hold it on screen for
-    ; two seconds first.
-    lda hnd_onerr_lo
-    ora hnd_onerr_hi
-    bne @go
-    ldx #120
-    jsr hnd_wait_x_jiffies
-@go:
+    ; With ONERR set: branch to its line. Without it the script ends, and
+    ; hnd_end_script holds the message on screen until a key is pressed.
     jmp hnd_error               ; ONERR target, or restore the IDE
 
 ; ----------------------------------------------------------------------------
@@ -1420,6 +1450,9 @@ hnd_print_strz:
 
 hnd_modasm_name:
     .byte $4D,$4F,$44,$41,$53,$4D   ; "MODASM" (matches modules.asm)
+
+msg_any_key:
+    .byte "PRESS ANY KEY",0
 
 msg_src_nf:
     .byte "?ASSEMBLE: SOURCE NOT FOUND",$0D,0

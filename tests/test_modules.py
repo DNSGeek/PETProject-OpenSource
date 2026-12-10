@@ -31,7 +31,7 @@ REPO = Path(__file__).resolve().parent.parent
 BUILD = REPO / "build"
 
 BUF = 0x3000
-BUF_END = 0x9000  # 24 K, like the C64 editor's buffer
+BUF_END = 0x9000  # 24 K; the C64 editor's own buffer is a little larger
 RETURN_TO = 0xCFF0  # sentinel return address for the module's RTS
 GETIN = 0xFFE4
 CHROUT = 0xFFD2

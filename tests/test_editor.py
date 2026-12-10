@@ -27,6 +27,11 @@ against a full redraw, sideways scrolling in steps, the settings popover
 leaving the text's colours alone, and cycle budgets for the common keys;
 and that a save, text or BASIC, only reads the buffer.
 
+And the code the popovers and status messages share: each setting changing
+its own byte and wrapping, the module picker's box, line numbers written as
+decimal (auto-numbering and the assembler's error line), and the size of
+the buffer.
+
 Usage:
     bash make_petproject.sh      # produces build/*.prg
     python3 tests/test_editor.py
@@ -668,6 +673,81 @@ def test_settings_popover():
     check(ed.screen() == before, "and closing the popover puts the screen back")
 
 
+def test_settings_values():
+    names = ("SETTING_DRIVE", "SETTING_BORDER", "SETTING_BG", "SETTING_FG")
+    names += ("SETTING_BLINK", "PROG_DRIVE")
+    ed = Editor()
+    start = [ed.flag(n) for n in names]
+    assert start == [8, 6, 0, 14, 1, 8], start
+    # one step right on every row, top to bottom
+    ed.keys([KEY_F1] + [KEY_RIGHT, KEY_DOWN] * 5)
+    check(
+        [ed.flag(n) for n in names] == [9, 7, 1, 15, 0, 8],
+        "each row of the settings changes its own setting, and only that",
+    )
+    # the cursor is back on the drive row: wrap below the minimum and back
+    ed.keys([KEY_LEFT, KEY_LEFT])
+    drive_low = ed.flag("SETTING_DRIVE")
+    ed.keys([KEY_RIGHT, KEY_UP, KEY_RIGHT, KEY_UP, KEY_RIGHT])
+    check(
+        drive_low == 11
+        and [ed.flag(n) for n in names] == [8, 7, 1, 0, 1, 8]
+        and ed.mem[0xD020] & 15 == 7,
+        "values wrap at both ends, and the drive the IDE loaded from stays put",
+    )
+    ed.keys([KEY_STOP])
+
+
+def test_module_picker_box():
+    ed = Editor()
+    ed.keys([KEY_F8])
+    rows = [screen_text(ed.mem[0x400 + 40 * r : 0x428 + 40 * r]) for r in range(3, 12)]
+    colors = [ed.mem[0xD800 + 40 * r + 20] & 15 for r in range(3, 12)]
+    check(
+        rows[1][1:].startswith("]MODULES   F8=CLOSE")
+        and [r[2:5] for r in rows[3:8]] == ["1. ", "2. ", "3. ", "4. ", "5. "]
+        and rows[0][1] == "p"
+        and rows[8][1] == "m"
+        and colors == [11, 1, 11, 1, 11, 11, 11, 11, 11],
+        "the module picker draws its box, title and five items where they belong",
+    )
+    ed.keys([KEY_STOP])
+
+
+def test_line_numbers_in_decimal():
+    for text, want in (
+        (b"10 PRINT", b"10 PRINT\r20 A"),
+        (b"9990 PRINT", b"9990 PRINT\r10000 A"),
+        (b"63980 PRINT", b"63980 PRINT\r63990 A"),
+    ):
+        ed = Editor()
+        ed.place(text, len(text), basic=True)
+        ed.keys([KEY_RETURN, ord("A")])
+        assert ed.text() == want, ed.text()
+    ed = Editor()
+    ed.place(b"100 A\r105 B", 5, basic=True)
+    ed.keys([KEY_RETURN, ord("A")])
+    check(
+        ed.text() == b"100 A\r102 A\r105 B",
+        "RETURN numbers the next BASIC line, with 1 to 5 digits",
+    )
+    for line in (3, 100, 10007):
+        ed = Editor(modules=MODULES + ("MODASM",))
+        src = b"*=$C000\r" + b"\r" * (line - 2) + b" BOGUS\r RTS\r"
+        ed.set_text(src, basic=False, name=b"SRC", dirty=False)
+        ed.keys([KEY_F8, KEY_RETURN] + list(b"OUT") + [KEY_RETURN])
+        assert ed.saw(f"ERR {line}: BAD MNEMONIC"), sorted(ed.status_rows)
+        assert "OUT" not in ed.files and ed.text() == src
+    print("ok: an assembly error names its line, with 1 to 5 digits")
+
+
+def test_buffer_size():
+    check(
+        WBE == 0x9FFF and WBE - WB >= 27 * 1024,
+        f"the buffer runs to $9FFF: {WBE - WB} bytes",
+    )
+
+
 def test_speed():
     # Cycle budgets (1 MHz: 1000 cycles = 1 ms), roughly twice what each
     # costs now and a fraction of what it used to (typing 45K, DEL 360K,
@@ -722,8 +802,15 @@ def test_save_reads_only():
     print("ok: a BASIC save leaves text and cursor alone, wherever the cursor is")
     # the buffer nearly full, the last line without a CR
     line = b'%d PRINT"HELLO WORLD";A$:GOSUB 1000:IF X=1 THEN GOTO 20\r'
-    full = b"".join(line % i for i in range(10, 9000, 10))[: WBE - WB - 6] + b":PRINT"
-    assert len(full) == WBE - WB and full[-7] != 0x0D
+    # Whole lines, then a last line of colons that ends in a keyword. Cutting
+    # the listing at a fixed offset would put the keyword inside a string
+    # for some buffer sizes, and the buffer's size follows the editor's.
+    body = b"".join(line % i for i in range(10, 9000, 10))
+    room = WBE - WB
+    assert len(body) > room, "the buffer has outgrown this listing"
+    keep = body[: body.rindex(b"\r", 0, room - 12) + 1]
+    full = keep + b"9999 " + b":" * (room - len(keep) - 11) + b":PRINT"
+    assert len(full) == room and full[-7] != 0x0D
     prog = full[40:]
     ed = Editor()
     ed.place(prog, 100, basic=True, name=b"BIG", dirty=True)
@@ -798,6 +885,10 @@ def main():
     test_partial_repaints()
     test_sideways_scroll()
     test_settings_popover()
+    test_settings_values()
+    test_module_picker_box()
+    test_line_numbers_in_decimal()
+    test_buffer_size()
     test_speed()
     test_save_reads_only()
     test_basic_save_failures()

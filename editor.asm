@@ -1,5 +1,5 @@
 ;
-; PETPROJECT v0.1 — Editor
+; PETPROJECT — Editor (releases are git tags; see the GitHub releases page)
 ;
 
 .setcpu "6502"
@@ -1102,12 +1102,12 @@ status_text:
 .include "loadsave.asm"
 
 ; ============================================================================
-; Settings popover — F2
+; Settings popover — F1
 ;
 ; Layout (screen rows 2–11, cols 1–38):
 ;
 ;  row 2:  +------------------------------------+
-;  row 3:  | petproject settings    f2=close   |
+;  row 3:  | petproject settings    f1=close   |
 ;  row 4:  |                                    |
 ;  row 5:  |  drive:        [  8]  < >          |
 ;  row 6:  |  border:       [  6]  < >   ##     |
@@ -1120,7 +1120,7 @@ status_text:
 ; SETTINGS_ROW selects the highlighted row (0=drive .. 4=blink).
 ; Left/right arrows change the value with wraparound.
 ; Up/down arrows move between rows.
-; F2 or RUN/STOP closes. Changes apply live and are saved on close.
+; F1 or RUN/STOP closes. Changes apply live and are saved on close.
 ;
 ; Screen-writing helpers use SCREEN_PTR as a screen RAM pointer and
 ; TMP as scratch — safe since no editor operations run while open.
@@ -1147,7 +1147,7 @@ POP_VALUE_CLR  = $03               ; cyan       — value fields
 POP_SWATCH_COL = 32                ; screen column of color swatch (2 chars)
 
 ; ============================================================================
-; do_settings_popover — entry point, called from main_loop F2 handler
+; do_settings_popover — entry point, called from main_loop F1 handler
 ; ============================================================================
 do_settings_popover:
     lda #0

@@ -244,7 +244,6 @@ Runs the MODASM assembler on a source file from inside a running script, then
 ```basic
 10 DRIVE 8
 20 ONERR 100
-30 DELETE "DEMO"
 40 ASSEMBLE "DEMO.S" TO "DEMO"
 50 PRINT "BUILD OK"
 60 END
@@ -267,9 +266,10 @@ Notes and caveats:
   loads from the drive the IDE booted from (device 8 if that is unknown). The **output PRG is written to the current `DRIVE`**.
 - Source files saved by the PETProject editor (PRG-typed raw text) and genuine
   SEQ files both work — the loader retries with `,S,R` automatically.
-- **The output file must not already exist.** MODASM writes with a bare name,
-  so an existing file produces `63, FILE EXISTS`. `DELETE` the output first
-  (as in the example above).
+- **An existing output file is replaced.** MODASM opens the output as
+  `@0:name`, and only after the source has assembled without errors, so a
+  failed build leaves the previous PRG in place. There is no need to `DELETE`
+  it first.
 - Maximum source size after includes: `$0801`–`$9FFF` (just under 38 KB).
 - On assembly failure, the script prints `?ASSEMBLE ERROR IN LINE n` (the
   **source** line number) and raises an error. With `ONERR` set, your handler

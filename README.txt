@@ -1,5 +1,5 @@
-PETProject v0.1 — A C64-native BASIC and 6502 assembly IDE
-===========================================================
+PETProject — A C64-native BASIC and 6502 assembly IDE
+======================================================
 
 Download the IDE from https://gopherbrokesoftware.com/petproject
 
@@ -15,7 +15,8 @@ FEATURES
   - Inline 6502 two-pass assembler (MODASM)
   - 6502 disassembler (MODDIS)
   - BASIC line renumber (MODREN)
-  - Disk utility — directory browser, delete, rename, format (MODDSK)
+  - Disk utility — directory browser, format, raw drive commands for
+    scratch and rename (MODDSK)
   - Search and replace (MODSFR, CTRL+F)
   - BASIC scripting engine with extended keywords (MODSCT/MODSCR/MODSCRH)
     (requires REU for script tokenization and IDE snapshot)

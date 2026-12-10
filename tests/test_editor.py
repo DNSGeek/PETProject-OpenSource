@@ -27,6 +27,10 @@ against a full redraw, sideways scrolling in steps, the settings popover
 leaving the text's colours alone, and cycle budgets for the common keys;
 and that a save, text or BASIC, only reads the buffer.
 
+And editing as a whole: random sessions of typing, DEL, RETURN, cursor and
+page keys against a model of the document (test_editing_against_a_model),
+which is what checks the block moves of the gap and the partial scrolls.
+
 And the code the popovers and status messages share: each setting changing
 its own byte and wrapping, the module picker's box, line numbers written as
 decimal (auto-numbering and the assembler's error line), and the size of
@@ -557,6 +561,30 @@ def test_syntax_colors():
         row_of(ed, 1)[1][:7] == [8] * 5 + [FG] * 2 and row_of(ed, 2)[1][0] == 8,
         "assembly: directives",
     )
+    # what a word is depends on what follows it, and on where it stands
+    LB, MN, DR, CM = 3, 7, 8, 15
+    for line, want in (
+        (b"    .BYTE 1", [FG] * 4 + [DR] * 5 + [FG] * 2),
+        (b"LOOP: .WORD 2 ; X", [LB] * 5 + [FG] + [DR] * 5 + [FG] * 3 + [CM] * 3),
+        (b"    *= $C000", [FG] * 4 + [DR] + [FG] * 7),
+        (b"BORDER = $D020 ; X", [LB] * 6 + [FG] * 9 + [CM] * 3),
+        (b"BORDER=$D020", [LB] * 6 + [FG] * 6),
+        (b"LDA #1 ; X", [MN] * 3 + [FG] * 4 + [CM] * 3),
+        (b"RTS", [MN] * 3),
+        (b"LOOP:LDA #1", [LB] * 5 + [MN] * 3 + [FG] * 3),
+        (b"LOOP: RTS", [LB] * 5 + [FG] + [MN] * 3),
+        (b"; LOOP: = .BYTE", [CM] * 15),
+    ):
+        ed.place(line + b"\r", 0, basic=False)
+        got = row_of(ed, 0)[1][: len(want)]
+        assert got == want, f"{line!r}: {got}"
+    print("ok: assembly: directives after blanks, equates, a mnemonic in column 0")
+    # a label or an equate whose ':' or '=' is past the window's right edge
+    for line, colour in ((b"A" * 60 + b": RTS", LB), (b"A" * 60 + b" = 1", LB)):
+        ed.place(line + b"\r", 0, basic=False)
+        assert row_of(ed, 0)[1] == [colour] * 40, line
+    ed.place(b"A" * 60 + b" #1\r", 0, basic=False)
+    check(row_of(ed, 0)[1] == [MN] * 40, "and a word wider than the window")
     # the window scrolled sideways: colours still follow the text
     line = b"10 REM" + b" " * 40 + b'X\r20 A=1:PRINT"' + b"Z" * 50 + b'":GOTO 20\r'
     ed.place(line, len(line) - 1, basic=True)
@@ -576,20 +604,22 @@ def test_syntax_colors():
     )
 
 
-def edit_session(ed, seed, steps):
+def edit_session(ed, seed, steps, mix=(0.45, 0.60, 0.66, 0.70)):
     """Random editing; after every key the screen must be what a full
-    redraw gives, and the cursor state what a full recompute gives."""
+    redraw gives, and the cursor state what a full recompute gives.
+    mix = where typing, DEL, RETURN and page keys end on a 0..1 scale;
+    cursor keys take the rest."""
     r = random.Random(seed)
     moves = [KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN]
     for n in range(steps):
         c = r.random()
-        if c < 0.45:
+        if c < mix[0]:
             key = r.choice(b'AX1 "=:;PRINT')
-        elif c < 0.60:
+        elif c < mix[1]:
             key = KEY_DEL
-        elif c < 0.66:
+        elif c < mix[2]:
             key = KEY_RETURN
-        elif c < 0.70:
+        elif c < mix[3]:
             key = r.choice([KEY_F2, KEY_F4])
         else:
             key = r.choice(moves)
@@ -609,6 +639,117 @@ def edit_session(ed, seed, steps):
         assert ed.view() == state, f"seed {seed} step {n} key ${key:02x}: cursor"
 
 
+CR = 0x0D
+
+
+def model_key(text, pos, goal, key):
+    """What one key does to a plain-text document: (text, cursor, goal).
+    goal is the column a run of up / down / page keys aims for, or None."""
+
+    def down(p):
+        end = text.find(b"\r", p)
+        if end < 0:
+            return len(text)  # the last line: to its end
+        nxt = text.find(b"\r", end + 1)
+        return min(end + 1 + goal, len(text) if nxt < 0 else nxt)
+
+    def up(p):
+        start = text.rfind(b"\r", 0, p) + 1
+        if start == 0:
+            return 0  # the first line: to its start
+        return min(text.rfind(b"\r", 0, start - 1) + 1 + goal, start - 1)
+
+    if key in (KEY_UP, KEY_DOWN, KEY_F2, KEY_F4):
+        if goal is None:
+            goal = pos - (text.rfind(b"\r", 0, pos) + 1)
+        for _ in range(24 if key in (KEY_F2, KEY_F4) else 1):
+            pos = down(pos) if key in (KEY_DOWN, KEY_F4) else up(pos)
+        return text, pos, goal
+    if key == KEY_LEFT:
+        pos = max(pos - 1, 0)
+    elif key == KEY_RIGHT:
+        pos = min(pos + 1, len(text))
+    elif key == KEY_DEL:
+        if pos:
+            text, pos = text[: pos - 1] + text[pos:], pos - 1
+    else:
+        text, pos = text[:pos] + bytes([key]) + text[pos:], pos + 1
+    return text, pos, None
+
+
+def model_session(ed, text, pos, seed, steps, weights):
+    """Random keys on a plain-text document, against model_key: after
+    every key the text and the cursor must be the model's, the cursor's
+    row and column what a full recompute gives, and the screen what a
+    full redraw gives. weights = (typing, DEL, RETURN, page, cursor)."""
+    r = random.Random(seed)
+    ed.place(text, pos, basic=False)
+    goal = None
+    kinds = ["type", "del", "return", "page", "move"]
+    for n in range(steps):
+        kind = r.choices(kinds, weights)[0]
+        if kind == "type":
+            key = r.choice(b"AX1 .;:=")
+        elif kind == "del":
+            key = KEY_DEL
+        elif kind == "return":
+            key = KEY_RETURN
+        elif kind == "page":
+            key = r.choice([KEY_F2, KEY_F4])
+        else:
+            key = r.choice([KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_UP, KEY_DOWN])
+        count = r.choice([1, 1, 1, 2, 5])
+        where = f"seed {seed} step {n} key ${key:02x} x{count}"
+        ed.keys([key] * count)
+        for _ in range(count):
+            text, pos, goal = model_key(text, pos, goal, key)
+        assert ed.text() == text, f"{where}: the text"
+        assert (
+            ed.gap()[0] - WB == pos
+        ), f"{where}: cursor at {ed.gap()[0] - WB}, not {pos}"
+        shown, state = ed.screen(), ed.view()
+        left, row, col, top = state
+        line_col = pos - (text.rfind(b"\r", 0, pos) + 1)
+        line_row = text[:pos].count(b"\r") - text[: top - WB].count(b"\r")
+        assert col < 40 and left + col == line_col, f"{where}: column {state}"
+        assert 0 <= line_row < 24 and row == line_row, f"{where}: row {state}"
+        saved_goal = (ed.flag("GOAL_SET"), ed.flag("GOAL_COL"))
+        ed.keys([KEY_REDRAW])
+        assert ed.screen() == shown, f"{where}: screen"
+        ed.call("ensure_cursor_visible")
+        assert ed.view() == state, f"{where}: cursor state"
+        # CTRL+L is a key like any other to the editor; to the session it is not
+        ed.mem[SYM["GOAL_SET"]], ed.mem[SYM["GOAL_COL"]] = saved_goal
+
+
+def test_editing_against_a_model():
+    r = random.Random(7)
+
+    def doc(lines, longest):
+        out = []
+        for i in range(lines):
+            n = r.choice([0, 0, 3, 12, 30, longest])
+            out.append(b"".join(bytes([r.choice(b"ABC ;.=")]) for _ in range(n)))
+        return b"\r".join(out)
+
+    # (lines, longest line, sessions, steps, weights: type DEL RETURN page cursor)
+    plans = (
+        (90, 38, 4, 70, (30, 15, 15, 10, 30)),  # everything, short lines
+        (90, 38, 3, 70, (5, 30, 30, 5, 30)),  # mostly RETURN and DEL
+        (120, 38, 3, 60, (5, 5, 5, 45, 40)),  # mostly paging and cursor keys
+        (60, 70, 3, 60, (25, 20, 20, 10, 25)),  # lines wider than the window
+        (8, 30, 2, 60, (10, 30, 30, 15, 15)),  # a text shorter than the window
+    )
+    seed = 100
+    for lines, longest, sessions, steps, weights in plans:
+        for _ in range(sessions):
+            text = doc(lines, longest)
+            ed = Editor()
+            model_session(ed, text, r.randrange(len(text) + 1), seed, steps, weights)
+            seed += 1
+    print(f"ok: {seed - 100} random editing sessions match a model of the document")
+
+
 def test_partial_repaints():
     # Typing, DEL and cursor moves inside a line repaint one row, or none,
     # and work out only the cursor's column. Whatever they leave on screen
@@ -621,6 +762,13 @@ def test_partial_repaints():
     ed.place(b"", 0, basic=True)
     edit_session(ed, 3, 40)
     print("ok: one-row and cursor-only repaints match a full redraw (3 sessions)")
+    # RETURN (with BASIC's line numbering), DEL at the start of a line and
+    # the page keys: rows moved up or down and two rows drawn
+    ed.place(BASIC_DOC, BASIC_DOC.index(b"\r", len(BASIC_DOC) // 3), basic=True)
+    edit_session(ed, 4, 80, mix=(0.10, 0.40, 0.70, 0.80))
+    ed.place(ASM_DOC, len(ASM_DOC) // 2, basic=False)
+    edit_session(ed, 5, 80, mix=(0.10, 0.40, 0.70, 0.80))
+    print("ok: so do RETURN, a DEL that joins two lines, and paging (2 sessions)")
     # Cursor down past the bottom row and back up past the top one: the
     # rows on screen are moved and one new row drawn, a line at a time.
     ed.place(ASM_DOC, 0, basic=False)
@@ -906,10 +1054,28 @@ def test_speed():
     costs["scrolling one line"] = (ed.cycles([KEY_DOWN]), 60_000)
     ed.keys([KEY_RIGHT] + [ord("B")] * 12)
     costs["a key past column 39"] = (ed.cycles([ord("C")] * 16) // 16, 45_000)
+    # RETURN and a DEL that joins two lines move the rows below and draw
+    # two (they cost a full redraw and more: 115K-195K and 120K-145K); a
+    # page key finds its place and moves the gap in one block (240K-360K).
+    ends = [i for i, c in enumerate(BASIC_DOC) if c == 0x0D]
+    for row in (0, 12, 23):
+        for what, keys, budget in (
+            ("RETURN", [KEY_RETURN], 75_000),
+            ("DEL joining two lines", [KEY_DEL], 90_000),
+            ("page down", [KEY_F4], 230_000),
+            ("page up", [KEY_F2], 230_000),
+        ):
+            ed.place(BASIC_DOC, ends[43], basic=True)  # row 23, 20 lines down
+            ed.keys([KEY_UP] * (23 - row))
+            assert ed.flag("CURSOR_ROW") == row
+            if keys == [KEY_DEL]:
+                ed.keys([KEY_RIGHT])  # to the start of the next line
+            costs[f"{what}, row {row}"] = (ed.cycles(keys), budget)
     for what, (cost, budget) in costs.items():
         assert cost < budget, f"{what}: {cost} cycles, budget {budget}"
     print(
-        "ok: typing, DEL, cursor, scrolling and redraw are inside their cycle budgets"
+        "ok: typing, DEL, RETURN, cursor, paging, scrolling and redraw are inside"
+        " their cycle budgets"
     )
 
 
@@ -1023,6 +1189,7 @@ def main():
     test_disk_utility()
     test_syntax_colors()
     test_partial_repaints()
+    test_editing_against_a_model()
     test_sideways_scroll()
     test_settings_popover()
     test_settings_values()

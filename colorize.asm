@@ -657,11 +657,19 @@ col_match_kw:
 ; ============================================================================
 ; colorize_line_asm — assembly source.
 ;
-;   start of line   ';' comment · '.' directive · '*' (as in *=) then the
-;                   operand · blanks, then a mnemonic · anything else is a
-;                   label, which runs to its ':'
+;   start of line   blanks, then a statement · anything else is a word
+;   statement       ';' comment · '.' directive · '*' (as in *=) then the
+;                   operand · anything else is a mnemonic
+;   word            in column 0, or after a label: a label if it ends in
+;                   ':' (then a statement may follow), an equate's name if
+;                   '=' comes next, otherwise a mnemonic · ';' '.' '*' there
+;                   are as in a statement
 ;   mnemonic        to the next blank or ';', then the operand
 ;   operand         text color; '"' opens a string, ';' a comment
+;
+; A directive after leading blanks ("    .byte 1") used to be colored as a
+; mnemonic, and a word in column 0 with no ':' as a label to the end of the
+; line.
 ;
 ; Same entry and exit as colorize_line.
 ; ============================================================================
@@ -675,26 +683,14 @@ colorize_line_asm:
 @sol:
     cpy ROW_END
     bcs @ret
+    ldx #COL_ASM_LABEL      ; a word here may be a label...
     lda LINE_BUF,y
-    cmp #$3B                ; ';' → full-line comment
-    bne :+
-    jmp @comment
-:   cmp #$2E                ; '.' → directive (.byte .word .org .text)
-    bne :+
-    ldx #COL_ASM_DIRECTIVE
-    bne @mnem               ; (always)
-:   cmp #$2A                ; '*' → *= org shorthand
-    bne :+
-    lda #COL_ASM_DIRECTIVE
-    sta COLOR_BUF,y
-    iny
-    bne @operand            ; (always)
-:   cmp #$20
+    cmp #$20
     beq @blank
     cmp #$09                ; TAB
-    bne @label              ; letter/digit/_ → start of label
+    bne @stmt
 
-    ; Leading blanks; the first thing after them is a mnemonic.
+    ; Leading blanks; a word after them is a mnemonic.
 @blank:
     lda SETTING_FG
     sta COLOR_BUF,y
@@ -706,10 +702,29 @@ colorize_line_asm:
     beq @blank
     cmp #$09
     beq @blank
-    cmp #$3B                ; ';' — empty statement
-    beq @comment
-    ldx #COL_ASM_MNEM
+    ldx #COL_ASM_MNEM       ; ...after blanks it is not
     ; fall through
+
+    ; ------------------------------------------------------------------
+    ; First character of a statement, in A; X = the color of a word here
+    ; ------------------------------------------------------------------
+@stmt:
+    cmp #$3B                ; ';' → comment
+    bne :+
+    jmp @comment
+:   cmp #$2A                ; '*' → *= org shorthand
+    bne :+
+    lda #COL_ASM_DIRECTIVE
+    sta COLOR_BUF,y
+    iny
+    bne @operand            ; (always)
+:   cmp #$2E                ; '.' → directive (.byte .word .org .text)
+    bne :+
+    ldx #COL_ASM_DIRECTIVE
+    bne @mnem               ; (always)
+:   cpx #COL_ASM_LABEL
+    bne @mnem
+    jmp @word
 
     ; ------------------------------------------------------------------
     ; Mnemonic or directive, in color X: to the next blank or ';'
@@ -779,16 +794,74 @@ colorize_line_asm:
     bne @comment            ; (always)
 
     ; ------------------------------------------------------------------
-    ; Label — everything up to and including its ':', then start of line
+    ; A word at the start of the line, or after a label: label color up
+    ; to and including a ':', then start of line again. If it ends at a
+    ; blank, ';' or '=' instead, look past the blanks: '=' makes it an
+    ; equate's name (label color), anything else a mnemonic in column 0.
     ; ------------------------------------------------------------------
-@label:
-    ldx LINE_BUF,y
+@word:
+    sty CLR_Y               ; where the word starts
+@word_loop:
+    lda LINE_BUF,y
+    cmp #$3A
+    beq @colon
+    cmp #$20
+    beq @word_end
+    cmp #$09
+    beq @word_end
+    cmp #$3B
+    beq @word_end
+    cmp #$3D
+    beq @word_end
     lda #COL_ASM_LABEL
     sta COLOR_BUF,y
     iny
-    cpx #$3A
-    bne :+
+    cpy ROW_END
+    bcc @word_loop
+    ; (the window ends inside the word: what follows it still decides)
+@word_end:
+    ; Look ahead in LINE_BUF itself, which holds the whole line and a 0
+    ; after it: first to the end of the word, then past any blanks.
+    tya
+    tax
+@peek_word:
+    lda LINE_BUF,x
+    beq @is_mnem            ; the line ends with the word
+    cmp #$3A
+    beq @to_operand         ; ':' beyond the window: a label after all
+    cmp #$3D
+    beq @to_operand         ; '=': an equate's name
+    cmp #$3B
+    beq @is_mnem
+    cmp #$20
+    beq @peek_blank
+    cmp #$09
+    beq @peek_blank
+    inx
+    bne @peek_word
+@peek_blank:
+    inx
+    lda LINE_BUF,x
+    cmp #$20
+    beq @peek_blank
+    cmp #$09
+    beq @peek_blank
+    cmp #$3D
+    beq @to_operand
+@is_mnem:
+    ; A mnemonic in column 0: color the word again.
+    sty CLR_TMP
+    ldx CLR_Y
+    lda #COL_ASM_MNEM
+:   cpx CLR_TMP
+    bcs @to_operand
+    sta COLOR_BUF,x
+    inx
+    bne :-                  ; (always)
+@to_operand:
+    jmp @operand
+@colon:
+    lda #COL_ASM_LABEL
+    sta COLOR_BUF,y
+    iny
     jmp @sol
-:   cpy ROW_END
-    bcc @label
-    rts

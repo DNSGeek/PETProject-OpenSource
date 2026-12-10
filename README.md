@@ -36,7 +36,7 @@ no modern PC, no special hardware required.
 - ⚙️ **Built-in two-pass assembler** — turn your source into runnable machine language
 - 🔍 **Built-in disassembler** with full illegal-opcode support; runs automatically when you open an ML file
 - 🔢 **Line renumbering** that also fixes `GOTO`/`GOSUB` targets
-- 💾 **Disk utility** — browse the directory, load files, delete, rename, format, and send raw drive commands
+- 💾 **Disk utility** — browse the directory, load files, format, and send raw drive commands (scratch and rename go through these)
 - 🔎 **Search & replace** with toggleable case sensitivity
 - ⌨️ **Keyword completion** — press `TAB` to cycle through completions
 - 📜 **BASIC scripting engine** with extended keywords to automate the IDE _(REU required)_
@@ -106,7 +106,7 @@ Reach these from the module picker (`F8`):
 | **Assemble** (MODASM)                  | Two-pass 6502 assembler — compiles the current buffer to ML          |
 | **Disassemble** (MODDIS)               | 6502 disassembler; runs automatically when loading an ML file        |
 | **Renumber** (MODREN)                  | Renumbers BASIC lines and updates `GOTO`/`GOSUB` targets             |
-| **Disk Utility** (MODDSK)              | Directory browser, delete, rename, format, raw commands              |
+| **Disk Utility** (MODDSK)              | Directory browser, format, raw drive commands (scratch, rename)      |
 | **Run Script** (MODSCT/MODSCR/MODSCRH) | Run BASIC automation scripts with extended keywords _(REU required)_ |
 
 Search & replace (MODSFR) is available directly via `CTRL+F`.
@@ -195,9 +195,6 @@ boot sector in `boot128.asm` (see `docs/c128-port-notes.md`).
 
 **Build tooling:** `make_petproject.sh` (full build), `build_modules.sh`
 (modules only), `make_disk.py` (creates the `.d64` image).
-
-**Reference:** `Resources/basic.asm` and `Resources/kernal.asm` are annotated
-ROM disassemblies kept for reference.
 
 ---
 

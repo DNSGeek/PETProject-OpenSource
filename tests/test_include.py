@@ -46,6 +46,7 @@ BATCH_FNAME = 0x02C1
 ASM_ERR_LINE_LO = 0xC008
 ASM_ERR_MSG = 0xC00A
 SRC_DEPTH = 0xBF00
+CIA1_PRB = 0xDC01  # keyboard matrix columns; bit 7 low on row 7 = RUN/STOP
 
 BUF_START = 0x3000
 RETURN_TO = 0xCFFF  # sentinel return address for the module's RTS
@@ -225,6 +226,8 @@ class Machine:
         self.mem[MOD_DRIVE] = 8
         self.mem[MOD_STATUS] = 0xFF
         self.mem[MOD_COMMAND] = 0x01  # batch: no keyboard prompt
+        self.mem[CIA1_PRB] = 0xFF  # no key down
+        self.stop_on_open = False  # True: RUN/STOP goes down as the output opens
         name = b"OUT"
         self.mem[BATCH_FNAME_LEN] = len(name)
         self.mem[BATCH_FNAME : BATCH_FNAME + len(name)] = list(name)
@@ -260,6 +263,8 @@ class Machine:
             elif pc == SETNAM:
                 d.setnam(m.a, m.x | (m.y << 8), self.mem)
             elif pc == OPEN:
+                if self.stop_on_open and d.pend_sa == 1:
+                    self.mem[CIA1_PRB] = 0x7F
                 self._set_carry(d.open())
             elif pc == CLOSE:
                 d.close(m.a)
@@ -311,9 +316,14 @@ class Machine:
         assert self.mem[SRC_DEPTH] == 0, "source frame stack not empty"
 
 
-def assemble(source, files=None, full=False):
+def assemble(source, files=None, full=False, stop=None):
+    """stop: "start" = RUN/STOP is down from the first line, "open" = it
+    goes down when the output file is opened."""
     m = Machine(source, files or {})
     m.drive.full = full
+    if stop == "start":
+        m.mem[CIA1_PRB] = 0x7F
+    m.stop_on_open = stop == "open"
     m.run()
     m.check_clean_finish()
     return m
@@ -777,6 +787,103 @@ def main():
     src = "*=$C000\n" + shifted("loop:") + " NOP\n JMP LOOP\n"
     expect_output(assemble(src), bytes.fromhex("00c0 ea 4c00c0"), "label case folds")
     print("ok: shifted letters assemble like unshifted ones")
+
+    # 27. Equates: "name = value" defines a name that is not a place in the
+    #     program.  A value under $100 selects zero-page modes, like any
+    #     other; spaces around the "=" are optional.
+    src = (
+        "BORDER = $D020\nWHITE=1\nZP  =  $FB   ; A POINTER\nNEXT = BORDER+1\n"
+        "LOB = <BORDER\nHIB = >BORDER\n"
+        "        *= $C000\nHERE = *\n"
+        "START:  LDA #WHITE\n        STA BORDER\n        STA NEXT\n"
+        "        STA ZP\n        LDA (ZP),Y\n        LDX #LOB\n        LDY #HIB\n"
+        "        JMP HERE\n"
+    )
+    expect_output(
+        assemble(src),
+        bytes.fromhex("00c0 a901 8d20d0 8d21d0 85fb b1fb a220 a0d0 4c00c0"),
+        "equates",
+    )
+    # an equate opens no @local scope: @L still belongs to OUTER
+    src = "*=$C000\nOUTER: LDX #3\n@L: DEX\nCOUNT = 3\n BNE @L\n RTS\n"
+    expect_output(
+        assemble(src), bytes.fromhex("00c0 a203 ca d0fd 60"), "equate inside a scope"
+    )
+    # used before it is defined: fine as a 16-bit address...
+    src = "*=$C000\n STA LATE\n RTS\nLATE = $D021\n"
+    expect_output(assemble(src), bytes.fromhex("00c0 8d21d0 60"), "late equate")
+    # ...but a late zero-page one was sized as 16 bits in pass 1
+    src = "*=$C000\n STA LATE\nMID: RTS\nLATE = $FB\n"
+    expect_error(assemble(src), "PHASE ERROR", "late zero-page equate", line=3)
+    for src, err, line in (
+        ("X = 1\nX = 2\n", "SYMBOL ERROR", 2),  # defined twice
+        ("*=$C000\nX: RTS\nX = 2\n", "SYMBOL ERROR", 3),  # ...or a label already
+        ("X = Y+1\nY = 2\n", "SYMBOL ERROR", 1),  # its value is not known yet
+        ("X =\n", "VALUE ERROR", 1),
+        ("X = 1 2\n", "SYNTAX ERROR", 1),
+    ):
+        m = assemble(src)
+        expect_error(m, err, src, line=line)
+        assert m.output is None, f"{src!r}: output written"
+    print("ok: equates")
+
+    # 28. Character literals, negative values, and * for the address of the
+    #     statement (or of the item, in a .byte / .word list).
+    src = (
+        "*=$C000\n LDA #'A'\n CMP #'A'+1\n LDX #' '\n LDY #';'  ; A SEMICOLON\n"
+        " .BYTE 'A','B',''','Z\n"
+    )
+    expect_output(
+        assemble(src),
+        bytes.fromhex("00c0 a941 c942 a220 a03b 41 42 27 5a"),
+        "character literals",
+    )
+    src = (
+        "*=$C000\n LDA #-1\n LDX #-128\n LDY #1-2\n LDA #<-2\n"
+        " .BYTE -1,5-10\n .WORD -2,-$100\n LDA -1\n"
+    )
+    expect_output(
+        assemble(src),
+        bytes.fromhex("00c0 a9ff a280 a0ff a9fe ff fb feff 00ff adffff"),
+        "negative values",
+    )
+    for stmt in (" LDA #-129", " .BYTE -200", " LDA #$FFFF", " LDA #$FF80"):
+        expect_error(assemble("*=$C000\n" + stmt + "\n"), "VALUE ERROR", stmt, line=2)
+    src = (
+        "*=$C000\nLOOP: JMP *\n BNE *+2\n BEQ *-2\n .WORD *,*\n .BYTE <*,>*\n"
+        " *= *+2\n LDA #<(*+1)\n"
+    )
+    expect_output(
+        assemble(src),
+        bytes.fromhex("00c0 4c00c0 d000 f0fc 07c0 09c0 0b c0 0000 a910"),
+        "* is the current address",
+    )
+    for stmt in (" LDA #'", " LDA #-", " LDA #'A'B"):
+        m = assemble("*=$C000\n" + stmt + "\n")
+        assert m.status == 1 and m.err_line == 2, f"{stmt!r}: {m.err_msg!r}"
+    print("ok: character literals, negative values and *")
+
+    # 29. A shift or rotate with no operand works on the accumulator.
+    src = "*=$C000\n ASL\n LSR\n ROL  ; COMMENT\n ROR\n ASL A\n ASL $10\n INX\n"
+    expect_output(
+        assemble(src), bytes.fromhex("00c0 0a 4a 2a 6a 0a 0610 e8"), "bare ASL"
+    )
+    expect_error(assemble("*=$C000\n LDA\n"), "BAD ADDR MODE", "bare LDA", line=2)
+    print("ok: ASL / LSR / ROL / ROR without an operand")
+
+    # 30. RUN/STOP ends an assembly while nothing has been written; once
+    #     the output file is open the assembly runs to its end, so that a
+    #     half-written file never replaces the last good build.
+    good = bytes.fromhex("00c0 a901 60")
+    src = "*=$C000\n LDA #2\n RTS\n"
+    m = assemble(src, {"OUT": good}, stop="start")
+    expect_error(m, "STOPPED", "RUN/STOP from the start", line=1)
+    assert m.output == good, "the existing output was touched"
+    m = assemble('*=$C000\n.INCLUDE "I"\n RTS\n', {"I": b" NOP\r" * 40}, stop="start")
+    expect_error(m, "STOPPED", "RUN/STOP, with an include")
+    m = assemble(src, {"OUT": good}, stop="open")
+    expect_output(m, bytes.fromhex("00c0 a902 60"), "RUN/STOP while writing")
+    print("ok: RUN/STOP stops an assembly, but not while it writes")
 
     print("\nall include tests passed")
 

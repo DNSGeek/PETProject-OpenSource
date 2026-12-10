@@ -124,6 +124,7 @@ def run_module(
     for a in range(0xE000, 0x10000):
         mem[a] = 0x60
     mem[GETIN : GETIN + 3] = [0xA9, 0x00, 0x60]
+    mem[0xDC01] = 0xFF  # keyboard matrix: no key down (MODASM reads STOP)
 
     m.sp = 0xFF
     m.stPush((RETURN_TO - 1) >> 8)

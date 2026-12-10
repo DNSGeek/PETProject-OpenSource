@@ -43,6 +43,8 @@
 ;   $03  Output written to disk
 ;   $04  Gap repositioned (MODSFR) or filename written (MODDSK)
 ;   $05  MODSCT: tokenization to REU succeeded
+;   $06  OK, and the module left a message on the status row: the editor
+;        holds it for 1.5 s (MODASM's "ASSEMBLED $0801-$0812")
 ;
 ; Required additions in editor.asm:
 ;
@@ -978,9 +980,14 @@ mod_call:
 
 @check_err:
     cmp #$01
+    bne :+
+    jmp mpop_show_error
+:   cmp #$06
     bne @ok
-    jsr mpop_show_error
-    rts
+    ; $06: the module left a message on the status row for the user to
+    ; read (MODASM's "ASSEMBLED $0801-$0812"). Hold it; the caller repaints
+    ; the row afterwards, as it does after any module.
+    jmp status_wait
 @ok:
     rts
 

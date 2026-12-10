@@ -9,13 +9,19 @@
 ;
 ; Input:  Plain text in editor gap buffer (via MOD_BUF/GAP params).
 ;         Source lines: [label:] MNEMONIC|directive [operand] [;comment] CR
+;                       name = value                      [;comment] CR
 ;                       (anything else left on the line is a SYNTAX ERROR)
 ;         Labels: up to 8 chars, alphanumeric + underscore, end with ':'
 ;                 @name = local to the preceding global label (see read_name)
 ;         Mnemonics: upper/lowercase, all official 6502
 ;         Operands: #val  val  val,X  val,Y  (val)  (val,X)  (val),Y  A
-;         Values: $xx/$xxxx hex, decimal, label, each +N / -N any number of
+;                   (ASL / LSR / ROL / ROR with no operand = accumulator)
+;         Values: $xx/$xxxx hex, decimal, 'c' (the character's PETSCII
+;                 code), * (the address of this statement), label; a
+;                 leading - negates; each +N / -N any number of
 ;                 times; <expr, >expr, <(expr), >(expr) = lo/hi of the whole
+;         Equates: name = value defines name as that value (pass 1, so every
+;                 label in the value must already be defined)
 ;         Directives: .org / *= addr    .byte val[,val...]    .word val[,val...]
 ;                     .text "string"    .include "filename"
 ;
@@ -302,6 +308,24 @@ ASM_SCOPE_HI    = $BF38
 ASM_LBL_VAL     = $BF39             ; 2 bytes
 .assert ASM_LBL_VAL + 2 <= LINE_BUF, error, "modasm: line state overlaps LINE_BUF"
 
+; ---- Expression and equate state (free RAM after the SYM_HASH bytes) ----
+; ASM_NEG: $FF once a minus sign has been used in the expression being
+; parsed (a leading "-" or a "-N" offset), so that need_byte can take
+; -128..-1 as a byte.  Cleared by parse_expr.
+ASM_NEG         = $BE90
+; ASM_NOFWD: $FF while an equate's value is parsed.  An equate is defined
+; in pass 1 from whatever its value is there, so a label that is not known
+; yet is an error instead of a placeholder (parse_label_ref).
+ASM_NOFWD       = $BE91
+; The equate's name, kept while its value is parsed: a label in the value
+; goes through ASM_LABEL too.
+ASM_EQU_NAME    = $BE92             ; 8 bytes
+.assert SYM_HASH + SYM_MAX <= ASM_NEG && ASM_EQU_NAME + 8 <= SRC_DEPTH, error, "modasm: expression state overlaps its neighbours"
+
+; CIA 1, for the STOP key (see run_pass)
+CIA1_PRA        = $DC00
+CIA1_PRB        = $DC01
+
 
 ; ============================================================================
 ; Module entry point
@@ -380,6 +404,7 @@ assemble:
     sta ASM_ERR
     sta ASM_OUT_OPEN
     sta ASM_FNAME_LEN
+    sta ASM_NOFWD
 
     ; Default PC = $0801
     lda #$01
@@ -480,9 +505,16 @@ assemble:
     lda ASM_ERR
     bne @done_err
 
-    ; Success
+    ; Success.  Interactively, say so on the status row and return $06:
+    ; the editor holds the row for a moment before it repaints it.  A
+    ; script gets the plain $00 and prints its own messages.
     lda #$00
-    sta MOD_STATUS
+    ldx MOD_COMMAND
+    cpx #ASM_CMD_BATCH
+    beq :+
+    jsr show_done
+    lda #$06
+:   sta MOD_STATUS
     jmp @restore_zp
 
 @done_err:
@@ -594,6 +626,23 @@ run_pass:
     inc ASM_LINE_HI
 :
 
+    ; RUN/STOP ends the assembly, as long as nothing has been written:
+    ; once the emit pass has opened the output ("@0:", replacing the last
+    ; build) it runs to the end, so that a half-written file never takes
+    ; the place of a good one.  IRQs are off, so the Kernal's STKEY is
+    ; stale: read the key itself, row 7 / column 7 of the matrix.  The
+    ; Kernal's own scan leaves the row select at $7F as well.
+    lda ASM_PASS
+    cmp #2
+    beq :+
+    lda #$7F
+    sta CIA1_PRA
+    lda CIA1_PRB
+    bmi :+                      ; bit 7 set: not pressed
+    jsr set_err_stop
+    jmp @done_pass
+:
+
     ; Activity spinner: tick every 16 lines, toggle color cell
     inc ASM_SPINNER
     lda ASM_SPINNER
@@ -643,7 +692,10 @@ parse_line:
     ; "*=", mnemonic) goes through the same dispatch as an unlabelled one.
     jsr check_for_label         ; C=1 if label found, label in ASM_LABEL
     bcc @stmt
-
+    cmp #'='
+    bne :+
+    jmp @equate                 ; "name = value"
+:
     ; Process label.  A global one opens a new @local scope (in both
     ; passes, so the scope numbers agree).
     lda ASM_LABEL
@@ -817,9 +869,44 @@ parse_line:
 @rts:
     rts
 
+; "name = value": the '=' is consumed and the name is in ASM_LABEL.  Pass 1
+; defines the name; the later passes have nothing to do on the line (its
+; syntax was checked in pass 1, which stops the assembly on an error).  An
+; equate is not a place in the program, so it opens no @local scope and
+; takes no part in the label phase check.
+@equate:
+    lda ASM_PASS
+    beq :+
+    jmp @done
+:   ldy #7
+:   lda ASM_LABEL,y
+    sta ASM_EQU_NAME,y
+    dey
+    bpl :-
+    jsr skip_spaces
+    dec ASM_NOFWD               ; $00 -> $FF: no forward references
+    jsr parse_value             ; result in ASM_VAL (and TMP)
+    inc ASM_NOFWD               ; (INC/DEC leave C alone)
+    bcc :+
+    jmp @err_val
+:   jsr at_eol                  ; nothing may follow but a comment
+    bcc :+
+    jmp @err_syntax
+:   ldy #7
+:   lda ASM_EQU_NAME,y
+    sta ASM_LABEL,y
+    dey
+    bpl :-
+    jsr sym_define_val          ; ASM_LABEL = ASM_VAL
+    bcc :+
+    jmp @err_sym
+:   jmp @done
+
 ; ============================================================================
-; check_for_label  -  scan ahead to see if current token ends with ':'
-; If yes: consume the label, store 8-char padded name in ASM_LABEL, C=1.
+; check_for_label  -  scan ahead to see if the line starts "name:" (a label)
+; or "name =" (an equate).
+; If yes: consume the name and the ':' or '=', store the 8-char padded name
+;         in ASM_LABEL, C=1, A = ':' or '='.
 ; If no: leave SRC_PTR unchanged, C=0.
 ; ============================================================================
 
@@ -834,8 +921,14 @@ check_for_label:
     beq @no_label
     jsr src_peek
     cmp #':'
+    beq @found
+    jsr skip_spaces             ; A = next char ("name = value")
+    cmp #'='
     bne @no_label
-    jsr src_advance             ; consume ':'
+@found:
+    pha
+    jsr src_advance             ; consume ':' or '='
+    pla
     sec
     rts
 
@@ -1010,10 +1103,29 @@ find_opcode:
 
     ; First try: exact mode match
     jsr @scan_for_mode
-    bcc @done
+    bcs :+
+    rts
+:
+    ; No operand, and the mnemonic has no implied form: accumulator, if it
+    ; has that one ("ASL" for "ASL A").  Both are one byte, in every pass.
+    lda ASM_MODE
+    .assert MODE_IMP = 0, error, "find_opcode tests MODE_IMP with BNE"
+    bne @not_imp
+    lda #MODE_ACC
+    sta ASM_MODE
+    lda TMP3
+    sta TMP2
+    lda TMP3+1
+    sta TMP2+1
+    jsr @scan_for_mode
+    bcc :+
+    lda #MODE_IMP               ; restore for the error message
+    sta ASM_MODE
+    sec
+:   rts
+@not_imp:
 
     ; If mode was ZP and not found, try ABS
-    lda ASM_MODE
     cmp #MODE_ZP
     bne @try_zpx_abx
     lda #MODE_ABS
@@ -1304,12 +1416,15 @@ parse_operand:
 ; TMP via parse_value; instruction operands consume ASM_VAL.  The two must
 ; never diverge, or ".byte >label" and ".word label+2" silently emit the
 ; wrong bytes while instructions look fine.
-; Supports: $hex, decimal, label, each optionally followed by +N / -N
-; offsets (spaces around the operator allowed), and <sum, >sum, <(sum),
-; >(sum) for the lo / hi byte of the whole sum.  C=1 on error.
+; Supports: $hex, decimal, 'c', *, label, with an optional leading minus,
+; each optionally followed by +N / -N offsets (spaces around the operator
+; allowed), and <sum, >sum, <(sum), >(sum) for the lo / hi byte of the
+; whole sum.  C=1 on error.
 ; ============================================================================
 
 parse_expr:
+    lda #0
+    sta ASM_NEG                 ; no minus sign seen yet
     jsr src_peek
 
     ; '<' / '>': lo / hi byte of the WHOLE following sum, "<table+10"
@@ -1363,11 +1478,29 @@ parse_expr:
     sec
     rts
 
-; parse_sum: base { [spaces] +|- [spaces] number } [spaces] -> TMP/TMP+1.
+; parse_sum: [-] base { [spaces] +|- [spaces] number } [spaces] -> TMP/TMP+1.
 ; Offsets are numeric literals; any number of them may follow the base.
+; A minus sign anywhere sets ASM_NEG (see need_byte).
 ; Returns with the spaces after the sum skipped and A = the next char.
 ; C=1 on error.
 parse_sum:
+    jsr src_peek
+    cmp #'-'
+    bne @base
+    jsr src_advance             ; a leading minus: 0 - base
+    jsr parse_expr_base
+    bcs @done
+    lda #0
+    sec
+    sbc TMP
+    sta TMP
+    lda #0
+    sbc TMP+1
+    sta TMP+1
+    lda #$FF
+    sta ASM_NEG
+    bne @loop                   ; (always)
+@base:
     jsr parse_expr_base
     bcs @done
 @loop:
@@ -1407,17 +1540,23 @@ parse_sum:
     lda TMP2+1
     sbc TMP+1
     sta TMP+1
+    lda #$FF
+    sta ASM_NEG
     jmp @loop
 @ok:
     clc
 @done:
     rts
 
-; parse_expr_base: $hex, decimal, or label ? TMP/TMP+1
+; parse_expr_base: $hex, decimal, 'c', * or label -> TMP/TMP+1
 parse_expr_base:
     jsr src_peek
     cmp #'$'
     beq @hex
+    cmp #'*'
+    beq @pc
+    cmp #$27                    ; apostrophe
+    beq @char
     ; Is it a digit? ? decimal
     cmp #'0'
     bcc @label
@@ -1432,6 +1571,38 @@ parse_expr_base:
 @label:
     jsr parse_label_ref         ; look up label in symbol table ? TMP/TMP+1
     rts
+@pc:
+    ; '*': the PC, which is the address of this instruction, or of this
+    ; item of a .byte / .word list (the PC moves on only once the
+    ; statement, or the item, has been placed).
+    jsr src_advance
+    lda ASM_PC_LO
+    sta TMP
+    lda ASM_PC_HI
+    sta TMP+1
+    clc
+    rts
+@char:
+    ; 'c': the character's code as it stands in the source (PETSCII).  The
+    ; closing apostrophe may be left out.
+    jsr src_advance
+    jsr src_peek
+    beq @char_err               ; end of source
+    cmp #$0D
+    beq @char_err               ; end of line
+    sta TMP
+    lda #0
+    sta TMP+1
+    jsr src_advance
+    jsr src_peek
+    cmp #$27
+    bne :+
+    jsr src_advance             ; consume the closing apostrophe
+:   clc
+    rts
+@char_err:
+    sec
+    rts
 
 ; ============================================================================
 ; need_byte  -  the value just parsed (TMP/TMP+1) is going into ONE byte: an
@@ -1440,6 +1611,9 @@ parse_expr_base:
 ; low byte and said nothing.  Pass 1 lets everything through: a label not
 ; yet defined is a 16-bit placeholder there (parse_label_ref); the verify
 ; pass sees the real value, before any output is written.  Clobbers A, Y.
+;
+; -128..-1 fits too ("#-1" is $FF), but only when the expression had a minus
+; sign in it (ASM_NEG): "#$FFFF" is still an error.
 ; ============================================================================
 
 need_byte:
@@ -1447,6 +1621,14 @@ need_byte:
     beq @fits
     lda ASM_PASS
     beq @fits
+    bit ASM_NEG
+    bpl @bad
+    lda TMP+1
+    cmp #$FF
+    bne @bad
+    lda TMP
+    bmi @fits                   ; $FF80..$FFFF = -128..-1
+@bad:
     jsr set_err_value
     sec
     rts
@@ -1619,6 +1801,12 @@ parse_label_ref:
     ; Not found
     lda ASM_PASS
     bne @err                    ; pass 2: error
+    bit ASM_NOFWD
+    bpl :+
+    jsr set_err_symbol          ; in an equate's value: SYMBOL ERROR
+    sec
+    rts
+:
     ; Pass 1: forward reference. Return a placeholder with NON-ZERO hi byte so
     ; that parse_operand sizes the instruction as ABS/ABX/ABY (3 bytes) rather
     ; than ZP/ZPX/ZPY (2 bytes).  Pass 2 resolves the real value, so the lo/hi
@@ -2217,9 +2405,15 @@ mark_emit:
 ; Symbol table routines
 ; ============================================================================
 
-; sym_define  -  add ASM_LABEL with current PC value to symbol table.
+; sym_define      -  add ASM_LABEL with current PC value to symbol table.
+; sym_define_val  -  add ASM_LABEL with the value in ASM_VAL_LO/HI (equates).
 ; C=1 if table full or duplicate.
 sym_define:
+    lda ASM_PC_LO
+    sta ASM_VAL_LO
+    lda ASM_PC_HI
+    sta ASM_VAL_HI
+sym_define_val:
     ; Check for duplicate (only warn  -  allow redefinition in pass 1 context)
     jsr sym_lookup              ; also leaves ASM_LABEL's hash in SYM_HCUR
     bcs @not_dup                ; not found  -  good
@@ -2251,11 +2445,11 @@ sym_define:
     cpy #8
     bne @name
 
-    ; Write 2-byte value (current PC)
-    lda ASM_PC_LO
+    ; Write 2-byte value
+    lda ASM_VAL_LO
     sta (TMP2),y
     iny
-    lda ASM_PC_HI
+    lda ASM_VAL_HI
     sta (TMP2),y
 
     ; Index the name's hash: SYM_HASH[count] = SYM_HCUR
@@ -3154,6 +3348,12 @@ set_err_range:
 
 set_err_io:
     lda #err_io_txt - err_msgs
+    .byte $2C                   ; BIT abs: skip the next LDA #
+
+; Last in the chain, so its offset is never a BIT operand either: its
+; message sits after err_org_txt, past the $A0 limit of the others.
+set_err_stop:
+    lda #err_stop_txt - err_msgs
     ; fall through
 
 set_err_common:
@@ -3187,6 +3387,79 @@ set_err_common:
     sta ASM_ERR_MSG,y           ; ensure zero terminator
 @already:
     rts
+
+; show_done  -  "ASSEMBLED $llll-$hhhh" on the status row: the load address
+; and the address of the last byte written (the PC is one past it).  With
+; no output at all it is just "ASSEMBLED".  The rest of the row is cleared.
+; Clobbers A, X, Y, TMP.
+show_done:
+    ldy #0
+@word:
+    lda done_txt,y
+    beq @addrs
+    jsr @put
+    bne @word                   ; (always: Y is never 0 after @put)
+@addrs:
+    bit ASM_EMITTED
+    bpl @clear                  ; nothing was placed
+    lda #$20
+    jsr @put
+    ldx ASM_LOAD_LO
+    lda ASM_LOAD_HI
+    jsr @hex4
+    lda #$2D                    ; '-'
+    jsr @put
+    ldx ASM_PC_LO               ; PC - 1
+    lda ASM_PC_HI
+    cpx #0
+    bne :+
+    sec
+    sbc #1
+:   dex
+    jsr @hex4
+@clear:
+    lda #$20
+:   cpy #COLS
+    bcs @done
+    sta STATUS_ROW,y
+    iny
+    bne :-                      ; (always)
+@done:
+    rts
+
+@hex4:                          ; '$' and A (hi), X (lo) as four hex digits
+    stx TMP
+    pha
+    lda #$24                    ; '$'
+    jsr @put
+    pla
+    jsr @hex2
+    lda TMP
+@hex2:
+    pha
+    lsr
+    lsr
+    lsr
+    lsr
+    jsr @nibble
+    pla
+    and #$0F
+@nibble:                        ; 0-9 -> $30-$39, 10-15 -> $01-$06 (A-F)
+    cmp #10
+    bcc :+
+    sbc #9                      ; (C=1)
+    bne @put                    ; (always)
+:   ora #$30
+@put:                           ; A = screen code, to column Y, in green
+    sta STATUS_ROW,y
+    lda #DONE_COLOR
+    sta COLOR,y
+    iny
+    rts
+
+DONE_COLOR = 5                  ; green
+done_txt:
+    .byte $01,$13,$13,$05,$0D,$02,$0C,$05,$04, 0                    ; ASSEMBLED
 
 ; copy_error_to_status  -  show error on screen status row
 copy_error_to_status:
@@ -3233,6 +3506,8 @@ err_phase_txt:
 ; the hi byte of a BIT operand and may exceed $A0.
 err_org_txt:
     .byte $0F,$12,$07,$20,$02,$01,$03,$0B,$17,$01,$12,$04,$13, 0    ; ORG BACKWARDS
+err_stop_txt:
+    .byte $13,$14,$0F,$10,$10,$05,$04, 0                            ; STOPPED
 err_msgs_end:
 .assert err_org_txt - err_msgs <= $A0, error, "modasm: err_msgs too long for the set_err_* offsets / BIT skip"
 .assert err_msgs_end - err_msgs <= $100, error, "modasm: err_msgs offsets must fit in a byte"

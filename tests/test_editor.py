@@ -102,6 +102,7 @@ class Editor:
         for a in range(0xE000, 0x10000):
             self.mem[a] = 0x60
         self.mem[0xBA] = 8  # booted from drive 8
+        self.mem[0xDC01] = 0xFF  # keyboard matrix: no key down (MODASM reads STOP)
         self.mpu.pc, self.mpu.sp = load + 12, 0xFF
         self.keys([])  # run the cold start up to the first idle poll
 
@@ -741,6 +742,32 @@ def test_line_numbers_in_decimal():
     print("ok: an assembly error names its line, with 1 to 5 digits")
 
 
+def test_assembler_reports():
+    asm = [KEY_F8, KEY_RETURN] + list(b"OUT") + [KEY_RETURN]
+    src = b"BORDER = $D020\r*=$C000\r LDA #1\r STA BORDER\r RTS\r"
+    ed = Editor(modules=MODULES + ("MODASM",))
+    ed.set_text(src, basic=False, name=b"SRC", dirty=False)
+    ed.keys(asm)
+    check(
+        ed.saw("ASSEMBLED $C000-$C005")
+        and ed.files.get("OUT") == bytes.fromhex("00c0 a901 8d20d0 60")
+        and screen_text(ed.mem[0x400:0x428]).startswith("F3=LOAD"),
+        "a good assembly says ASSEMBLED and where the program lies",
+    )
+    ed.set_text(b"; NOTHING\rX = 1\r", basic=False, name=b"SRC", dirty=False)
+    ed.keys(asm)
+    assert "ASSEMBLED" in ed.status_rows, sorted(ed.status_rows)
+    # RUN/STOP held down as the assembly starts
+    ed = Editor({"OUT": b"OLD"}, modules=MODULES + ("MODASM",))
+    ed.set_text(src, basic=False, name=b"SRC", dirty=False)
+    ed.mem[0xDC01] = 0x7F
+    ed.keys(asm)
+    check(
+        ed.saw("ERR 1: STOPPED") and ed.files["OUT"] == b"OLD" and ed.text() == src,
+        "RUN/STOP stops an assembly and leaves the old output file alone",
+    )
+
+
 def test_buffer_size():
     check(
         WBE == 0x9FFF and WBE - WB >= 27 * 1024,
@@ -888,6 +915,7 @@ def main():
     test_settings_values()
     test_module_picker_box()
     test_line_numbers_in_decimal()
+    test_assembler_reports()
     test_buffer_size()
     test_speed()
     test_save_reads_only()

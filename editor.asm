@@ -119,7 +119,10 @@ DEFAULT_BG_COLOR     = $00        ; black
 MODAL_BAR_COLOR      = $07        ; yellow — the alert bar color
 SCR_REVERSE          = $80        ; OR into a screen code for reverse video
 
-BUF_SIZE     = EDITOR_BUF_SIZE    ; working buffer (24 K on C64; 32 K in bank 1 on C128 — layout.inc)
+; The working buffer has no size constant of its own: it runs from work_buf
+; to work_buf_end (see the end of the BSS segment). On the C64 that is all
+; the RAM between the editor's variables and EDITOR_END; on the C128 it is
+; bank 1, $4000-$BFFE (layout.inc).
 
 ; ============================================================================
 ; Zero-page allocations
@@ -1248,7 +1251,7 @@ settings_max_tab: .byte 11, 15, 15, 15, 1
 
 settings_inc:
     ldx SETTINGS_ROW
-    jsr settings_get_val           ; A = current value
+    lda SETTING_DRIVE,x            ; A = current value
     clc
     adc #1
     cmp settings_max_tab,x
@@ -1256,68 +1259,21 @@ settings_inc:
     beq @store
     lda settings_min_tab,x         ; wrapped past max — go to min
 @store:
-    jmp settings_set_val           ; tail call (X still = SETTINGS_ROW)
+    sta SETTING_DRIVE,x
+    rts
 
 settings_dec:
     ldx SETTINGS_ROW
-    jsr settings_get_val
+    lda SETTING_DRIVE,x
     cmp settings_min_tab,x
     beq @wrap_to_max
     sec
     sbc #1
-    jmp settings_set_val
+    bcs @store                     ; (always: the value was above the minimum)
 @wrap_to_max:
     lda settings_max_tab,x
-    jmp settings_set_val
-
-; settings_get_val — return current setting value in A. X = row index.
-settings_get_val:
-    cpx #SET_ROW_DRIVE
-    bne @try_border
-    lda SETTING_DRIVE
-    rts
-@try_border:
-    cpx #SET_ROW_BORDER
-    bne @try_bg
-    lda SETTING_BORDER
-    rts
-@try_bg:
-    cpx #SET_ROW_BG
-    bne @try_fg
-    lda SETTING_BG
-    rts
-@try_fg:
-    cpx #SET_ROW_FG
-    bne @is_blink
-    lda SETTING_FG
-    rts
-@is_blink:
-    lda SETTING_BLINK
-    rts
-
-; settings_set_val — store A into the setting for row X.
-settings_set_val:
-    cpx #SET_ROW_DRIVE
-    bne @try_border
-    sta SETTING_DRIVE
-    rts
-@try_border:
-    cpx #SET_ROW_BORDER
-    bne @try_bg
-    sta SETTING_BORDER
-    rts
-@try_bg:
-    cpx #SET_ROW_BG
-    bne @try_fg
-    sta SETTING_BG
-    rts
-@try_fg:
-    cpx #SET_ROW_FG
-    bne @is_blink
-    sta SETTING_FG
-    rts
-@is_blink:
-    sta SETTING_BLINK
+@store:
+    sta SETTING_DRIVE,x
     rts
 
 ; ============================================================================
@@ -1493,7 +1449,7 @@ settings_draw_row:
     iny
 
     ; Get the current value and render it
-    jsr settings_get_val           ; A = value, X still = row index
+    lda SETTING_DRIVE,x            ; A = value, X still = row index
 
     cpx #SET_ROW_BLINK
     beq @render_blink
@@ -1646,7 +1602,7 @@ settings_draw_row:
     jsr pop_color_ptr              ; SCREEN_PTR = color RAM for this row
     ldx SAVED_X
     ldy #POP_SWATCH_COL
-    jsr settings_get_val           ; A = color index for row X
+    lda SETTING_DRIVE,x            ; A = color index for row X
     sta (SCREEN_PTR),y
     iny
     sta (SCREEN_PTR),y
@@ -1719,32 +1675,25 @@ pop_color_ptr:
     rts
 
 ; ============================================================================
-; pop_color_row — paint entire row A's color RAM with POP_CHROME_CLR
+; pop_color_row       — paint entire row A's color RAM with POP_CHROME_CLR
+; pop_color_row_white — the same with POP_HILITE_CLR
+; Clobbers A, X, Y.
 ; ============================================================================
 pop_color_row:
     jsr pop_color_ptr
-    ldy #0
-@loop:
     lda #POP_CHROME_CLR
-    sta (SCREEN_PTR),y
-    iny
-    cpy #40
-    bne @loop
-    rts
-
-; ============================================================================
-; pop_color_row_white — paint entire row A's color RAM with POP_HILITE_CLR
-; ============================================================================
+    bne pop_fill_row               ; (always)
 pop_color_row_white:
     jsr pop_color_ptr
-    ldy #0
-@loop:
     lda #POP_HILITE_CLR
+pop_fill_row:
+    ldy #COLS - 1
+@loop:
     sta (SCREEN_PTR),y
-    iny
-    cpy #40
-    bne @loop
+    dey
+    bpl @loop
     rts
+.assert POP_CHROME_CLR <> 0, error, "pop_color_row branches on a non-zero color"
 
 ; ============================================================================
 ; pop_clear_inner — clear the inner content of row A (fill with spaces)
@@ -3110,62 +3059,62 @@ an_find_next_number:
 
 ; ----------------------------------------------------------------------------
 ; an_emit_number — write AN_CUR as PETSCII decimal (no leading zeros) via
-; do_insert. Range 0..63999. Uses AN_TMP, AN_NEXT as scratch (AN_NEXT free here).
+; do_insert. Destroys AN_CUR.
 ; ----------------------------------------------------------------------------
 an_emit_number:
-    lda #0
-    sta AN_LEADING                  ; 0 = still suppressing leading zeros
+    jsr num_to_dec
+    ldx #0
+@out:
+    lda DEC_BUF,x
+    jsr do_insert                   ; preserves X
+    inx
+    cpx DEC_LEN
+    bne @out
+    rts
+
+; ----------------------------------------------------------------------------
+; num_to_dec — AN_CUR (0..65535) to decimal digits in DEC_BUF, no leading
+; zeros; DEC_LEN = number of digits (1..5). The digits are $30-$39, which is
+; both PETSCII and screen code. Destroys AN_CUR; clobbers A, X, Y, AN_TMP.
+; Shared by an_emit_number and the assembler's error line (asm_show_err).
+; ----------------------------------------------------------------------------
+num_to_dec:
+    ldy #0                          ; digits stored so far
     ldx #0                          ; divisor index 0..3 (10000,1000,100,10)
 @digit:
-    ; AN_NEXT = current divisor
-    lda an_div_lo,x
-    sta AN_NEXT
-    lda an_div_hi,x
-    sta AN_NEXT+1
-    lda #0
-    sta AN_TMP                      ; AN_TMP = digit count (single byte; <10)
-@sub:
-    ; if AN_CUR < divisor, stop
-    lda AN_CUR+1
-    cmp AN_NEXT+1
-    bcc @emit_digit
-    bne @do_sub
-    lda AN_CUR
-    cmp AN_NEXT
-    bcc @emit_digit
-@do_sub:
-    lda AN_CUR
-    sec
-    sbc AN_NEXT
-    sta AN_CUR
-    lda AN_CUR+1
-    sbc AN_NEXT+1
-    sta AN_CUR+1
-    inc AN_TMP
-    jmp @sub
-@emit_digit:
-    lda AN_TMP
-    bne @nonzero
-    ; digit is zero — emit only if we've already emitted a nonzero digit
-    lda AN_LEADING
-    beq @skip
     lda #PET_0
-    jsr do_insert
-    jmp @skip
-@nonzero:
-    lda #$FF
-    sta AN_LEADING
+    sta AN_TMP                      ; this digit, as a character
+@sub:
+    lda AN_CUR                      ; AN_CUR - divisor, kept only if >= 0
+    sec
+    sbc an_div_lo,x
+    sta AN_TMP+1
+    lda AN_CUR+1
+    sbc an_div_hi,x
+    bcc @digit_done
+    sta AN_CUR+1
+    lda AN_TMP+1
+    sta AN_CUR
+    inc AN_TMP
+    bne @sub                        ; (always)
+@digit_done:
     lda AN_TMP
-    ora #PET_0
-    jsr do_insert
-@skip:
+    cmp #PET_0
+    bne @keep
+    cpy #0
+    beq @next                       ; a leading zero: not stored
+@keep:
+    sta DEC_BUF,y
+    iny
+@next:
     inx
     cpx #4
     bne @digit
-    ; units digit always emitted
-    lda AN_CUR                      ; remainder 0..9
+    lda AN_CUR                      ; the units digit is always stored
     ora #PET_0
-    jsr do_insert
+    sta DEC_BUF,y
+    iny
+    sty DEC_LEN
     rts
 
 an_div_lo: .byte <10000, <1000, <100, <10
@@ -3651,12 +3600,18 @@ screen_lookup:   .res 256
 ; The order and offsets of this block are referenced in the save_settings
 ; implementation notes — keep them stable or update both together.
 
+; The five settings are in SET_ROW_* order, so the popover reads and writes
+; the one on row X as SETTING_DRIVE,x (asserted below).
 SETTING_DRIVE:  .res 1             ; device number for file I/O (default 8, range 8–11)
-PROG_DRIVE:     .res 1             ; drive the editor was loaded from; modules load from it
 SETTING_BORDER: .res 1             ; border color (C64 color index 0–15)
 SETTING_BG:     .res 1             ; background color (C64 color index 0–15)
 SETTING_FG:     .res 1             ; foreground / text color (C64 color index 0–15)
 SETTING_BLINK:  .res 1             ; cursor blink: 0=off, 1=on
+.assert SETTING_BORDER = SETTING_DRIVE + SET_ROW_BORDER, error, "settings block out of SET_ROW_* order"
+.assert SETTING_BG     = SETTING_DRIVE + SET_ROW_BG,     error, "settings block out of SET_ROW_* order"
+.assert SETTING_FG     = SETTING_DRIVE + SET_ROW_FG,     error, "settings block out of SET_ROW_* order"
+.assert SETTING_BLINK  = SETTING_DRIVE + SET_ROW_BLINK,  error, "settings block out of SET_ROW_* order"
+PROG_DRIVE:     .res 1             ; drive the editor was loaded from; modules load from it
 
 MOD_SEL_ROW:          .res 1   ; currently selected row in picker
 MOD_ITEM_TMP:         .res 1
@@ -3701,9 +3656,10 @@ RV_ROWS:         .res 1     ; rows left to draw
 
 ; ---- Auto-line-numbering scratch (insert_return) ----
 AN_CUR:          .res 2     ; current line number N (then computed next number)
-AN_NEXT:         .res 2     ; next line number M (also divisor scratch in emit)
-AN_TMP:          .res 2     ; 16-bit scratch (gap, mul10 temp)
-AN_LEADING:      .res 1     ; 0 = suppressing leading zeros in an_emit_number
+AN_NEXT:         .res 2     ; next line number M
+AN_TMP:          .res 2     ; 16-bit scratch (gap, mul10 temp, num_to_dec)
+DEC_BUF:         .res 5     ; num_to_dec: the digits, most significant first
+DEC_LEN:         .res 1     ; num_to_dec: how many
 
 ; ---- Tab completion state ----
 COMPL_ACTIVE: .res 1    ; $FF = cycling in progress, $00 = idle
@@ -3723,10 +3679,18 @@ C128_ASM_ERR:   .res C128_ASM_ERR_LEN ; copied out of bank 0 after a module call
 work_buf     = EDITOR_BUF_BASE
 work_buf_end = EDITOR_BUF_BASE + EDITOR_BUF_SIZE
 .else
-work_buf:      .res BUF_SIZE
-work_buf_end:                      ; label sits immediately after work_buf
-               .res 1              ; spare byte after the buffer: save_basic
-                                   ; puts a CR here for MODTOK when the
-                                   ; text runs to the end without one
+; The buffer is whatever lies between the end of the editor's variables and
+; EDITOR_END, less one byte: nothing is reserved for it, so this must stay
+; the last thing in the BSS segment. Every byte the editor's code or
+; variables shrink by goes to the buffer, and every byte they grow by comes
+; out of it; the link fails if that leaves less than EDITOR_BUF_MIN.
+work_buf:
+work_buf_end = EDITOR_END - 1      ; the last byte is the spare byte after
+                                   ; the buffer: save_basic puts a CR there
+                                   ; for MODTOK when the text runs to the
+                                   ; end without one
+.import __BSS_RUN__: absolute, __BSS_SIZE__: absolute
+.assert work_buf = __BSS_RUN__ + __BSS_SIZE__, lderror, "work_buf is not the last thing in BSS: something is declared after it"
+.assert work_buf_end - work_buf >= EDITOR_BUF_MIN, lderror, "the editor has grown until the buffer is smaller than EDITOR_BUF_MIN (layout.inc)"
 .endif
 .segment "CODE"

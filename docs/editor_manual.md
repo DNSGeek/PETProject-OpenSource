@@ -9,7 +9,7 @@
 - Line renumbering, including GOTO and GOSUB targets
 - Disk browser: View directory, format disks, open files, send raw commands
 - Built in search/replace with toggleable case sensitivity
-- Up to 24KB of space for source code
+- Up to about 28KB of space for source code (32KB on the C128)
 - Many small quality of life enhancements to make writing code on a C64 nicer
 - Fully self contained, does not depend on anything else. Runs perfectly on a stock C64.
 

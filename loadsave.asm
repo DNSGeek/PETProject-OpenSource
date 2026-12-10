@@ -1023,25 +1023,28 @@ prompt_draw_name:
 
 ; ============================================================================
 ; show_io_error — "I/O ERROR" on status row ~1.5 s.
+; show_too_big  — "FILE TOO LARGE", same display.
+; show_msg_x    — any message of status_msgs, X = its offset in the table.
+; status_red_char — A = screen code to STATUS_ROW column Y, in red; Y += 1.
+;                   Preserves X.
+; status_wait   — hold a status message ~1.5 s (90 jiffies).
 ; ============================================================================
 
-show_too_big:                       ; "FILE TOO LARGE", same display
-    ldx #too_big_text - io_error_text
+show_too_big:
+    ldx #too_big_text - status_msgs
     bne show_msg_x                  ; (always)
 show_io_error:
-    ldx #0
+    ldx #io_error_text - status_msgs
 show_msg_x:
     ldy #0
 @wr:
-    lda io_error_text,x
-    beq @wait
-    sta STATUS_ROW,y
-    lda #2
-    sta COLOR,y
+    lda status_msgs,x
+    beq status_wait
+    jsr status_red_char
     inx
-    iny
     bne @wr                         ; (always)
-@wait:
+
+status_wait:
     lda JIFFY_LO
     clc
     adc #90
@@ -1052,12 +1055,30 @@ show_msg_x:
     bne @spin
     rts
 
+status_red_char:
+    sta STATUS_ROW,y
+    lda #2
+    sta COLOR,y
+    iny
+    rts
+
+; Zero-terminated screen codes. show_msg_x indexes the table with X, so it
+; must stay under 256 bytes (asserted below).
+status_msgs:
 io_error_text:
     .byte $09,$2F,$0F,$20,$05,$12,$12,$0F,$12,$20, 0
 too_big_text:
     ; "FILE TOO LARGE" padded to cover a "LOAD: " prompt and its 16-char name
     .byte $06,$09,$0C,$05,$20,$14,$0F,$0F,$20,$0C,$01,$12,$07,$05
     .byte $20,$20,$20,$20,$20,$20,$20,$20, 0
+mpop_err_text:
+    ; "MODULE ERROR      " screen codes
+    .byte $0D,$0F,$04,$15,$0C,$05,$20,$05,$12,$12,$0F,$12,$20,$20,$20,$20,$20,$20, 0
+mpop_load_err_text:
+    ; "MODULE NOT FOUND  " screen codes
+    .byte $0D,$0F,$04,$15,$0C,$05,$20,$0E,$0F,$14,$20,$06,$0F,$15,$0E,$04,$20,$20, 0
+status_msgs_end:
+.assert status_msgs_end - status_msgs < 256, error, "status_msgs has outgrown an 8-bit index"
 
 ; ============================================================================
 ; load_is_binary — C=1 if the bytes just loaded to work_buf..BUF_PTR start

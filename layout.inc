@@ -9,7 +9,9 @@
 ;
 ;   EDITOR_LOAD      PRG load address of the editor (start of the BASIC stub)
 ;   EDITOR_END       exclusive end of the editor's MAIN memory area in the cfg
-;   EDITOR_BUF_SIZE  size of the editor's gap-buffer work area
+;   EDITOR_BUF_SIZE  size of the editor's gap-buffer work area (C128)
+;   EDITOR_BUF_MIN   the least the C64 buffer may be: there it is not a fixed
+;                    size but all the RAM the editor leaves below EDITOR_END
 ;   MOD_LO_BASE/SIZE the "low" module region: moddet, modtok, moddsk, modren,
 ;                    modsfr, modscrh load here, and modasm keeps its 4 K of
 ;                    working state (symbol table etc.) here while it runs
@@ -21,7 +23,8 @@
 ; ---------------------------------------------------------------------------
 ; C64 (default) — the layout the project has always used
 ; ---------------------------------------------------------------------------
-;   $0801-$9FFF  editor (24 K buffer; the link fails past $A000)
+;   $0801-$9FFF  editor, then its buffer in the rest (about 28 K; the link
+;                fails under EDITOR_BUF_MIN)
 ;                                              $A000-$BFFF  MOD_HI (8 K)
 ;   $C000-$CFFF  MOD_LO (4 K)                  $D000+       I/O, KERNAL
 ;
@@ -99,7 +102,10 @@ EDITOR_LOAD     = $0801
 EDITOR_END      = $A000         ; = MOD_HI_BASE: the editor and its buffer must
                                 ; end below the module regions, or loading a
                                 ; module would overwrite them
-EDITOR_BUF_SIZE = $6000
+EDITOR_BUF_MIN  = $6C00         ; 27 K. The buffer runs from the end of the
+                                ; editor's variables to EDITOR_END - 1, so
+                                ; it shrinks as the editor grows; this is
+                                ; the floor the docs promise
 MOD_LO_BASE     = $C000
 MOD_LO_SIZE     = $1000
 MOD_HI_BASE     = $A000

@@ -371,7 +371,7 @@ mpop_draw_items_only:
 mpop_draw_box:
     ; Top border row
     lda #MPOP_TOP
-    jsr mpop_row_ptr
+    jsr pop_row_ptr
     ldy #MPOP_LEFT
     lda #$70                        ; top-left corner
     sta (SCREEN_PTR),y
@@ -396,7 +396,7 @@ mpop_draw_box:
     lda MOD_TMP
     cmp #(MPOP_TOP + 8)
     beq @bot_border
-    jsr mpop_row_ptr
+    jsr pop_row_ptr
     ldy #MPOP_LEFT
     lda #$5D
     sta (SCREEN_PTR),y
@@ -419,7 +419,7 @@ mpop_draw_box:
 
 @bot_border:
     lda #(MPOP_TOP + 8)
-    jsr mpop_row_ptr
+    jsr pop_row_ptr
     ldy #MPOP_LEFT
     lda #$6D                        ; bot-left
     sta (SCREEN_PTR),y
@@ -444,7 +444,7 @@ mpop_draw_box:
 
 mpop_draw_title:
     lda #(MPOP_TOP + 1)
-    jsr mpop_row_ptr
+    jsr pop_row_ptr
     ldy #MPOP_INNER_LEFT
     ldx #0
 @loop:
@@ -478,8 +478,8 @@ mpop_draw_item:
     ; Compute screen row = MPOP_ITEM_ROW0 + item_index
     clc
     adc #MPOP_ITEM_ROW0
-    jsr mpop_row_ptr                ; SCREEN_PTR = screen addr of this row
-                                    ; (mpop_row_ptr clobbers A, X but not stack)
+    jsr pop_row_ptr                ; SCREEN_PTR = screen addr of this row
+                                    ; (pop_row_ptr clobbers A, X but not stack)
     pla                             ; restore item_index
     pha                             ; keep a copy on stack
 
@@ -1002,25 +1002,8 @@ mpop_show_error:
     beq asm_show_err                ; MODASM error → rich display, includes wait
 @generic:
     ; Generic "MODULE ERROR" for all other module failures
-    ldy #0
-@wr:
-    lda mpop_err_text,y
-    beq @wait
-    sta STATUS_ROW,y
-    lda #2
-    sta COLOR,y
-    iny
-    jmp @wr
-@wait:
-    lda JIFFY_LO
-    clc
-    adc #90
-    sta IO_SCRATCH
-@spin:
-    lda JIFFY_LO
-    cmp IO_SCRATCH
-    bne @spin
-    rts
+    ldx #mpop_err_text - status_msgs
+    jmp show_msg_x                  ; message, ~1.5 s wait (loadsave.asm)
 
 ; ============================================================================
 ; asm_show_err — rich MODASM error display.
@@ -1032,8 +1015,8 @@ mpop_show_error:
 ;
 ; directly onto STATUS_ROW in red, then waits ~1.5 s.
 ;
-; Uses: A, X, Y, TMP (ZP 2-byte), AN_CUR, AN_TMP, AN_NEXT (BSS).
-; Does NOT call do_insert — writes screen codes straight to screen/color RAM.
+; Uses: A, X, Y, AN_CUR, AN_TMP, DEC_BUF, DEC_LEN (BSS).
+; Writes screen codes straight to screen/color RAM (status_red_char).
 ; ============================================================================
 
 ; Screen-code constants for the fixed prefix "ERR "
@@ -1059,179 +1042,62 @@ ASM_ERR_MSG     = MOD_LO_BASE + $0A
 .endif
 
 asm_show_err:
-    ; --- 1. Write "ERR " prefix ---
-    ldy #0
-@prefix:
-    lda asm_err_prefix_txt,y
-    sta STATUS_ROW,y
-    lda #2                          ; red
-    sta COLOR,y
-    iny
-    cpy #4
-    bne @prefix
-    ; Y = 4 (first digit position)
-
-    ; --- 2. Write line number as decimal, no leading zeros ---
-    ; Load 16-bit line number into AN_CUR (reuse existing BSS scratch).
-    ; an_emit_number writes via do_insert; we can't use it here.
-    ; Instead: same repeated-subtraction algorithm, writing to STATUS_ROW,Y.
+    ; Line number to decimal first: num_to_dec uses every register.
     lda ASM_ERR_LINE_LO
     sta AN_CUR
     lda ASM_ERR_LINE_HI
     sta AN_CUR+1
+    jsr num_to_dec                  ; DEC_BUF / DEC_LEN (editor.asm)
 
-    ; Reuse an_div_lo/an_div_hi table from editor.asm (same link unit).
-    ; AN_LEADING: 0 = still suppressing leading zeros, $FF = digit emitted.
-    lda #0
-    sta AN_LEADING
-    ldx #0                          ; divisor index 0..3 (10000,1000,100,10)
-@digit:
-    lda an_div_lo,x
-    sta AN_NEXT
-    lda an_div_hi,x
-    sta AN_NEXT+1
-    lda #0
-    sta AN_TMP                      ; AN_TMP = quotient digit
-@sub:
-    lda AN_CUR+1
-    cmp AN_NEXT+1
-    bcc @emit
-    bne @do_sub
-    lda AN_CUR
-    cmp AN_NEXT
-    bcc @emit
-@do_sub:
-    lda AN_CUR
-    sec
-    sbc AN_NEXT
-    sta AN_CUR
-    lda AN_CUR+1
-    sbc AN_NEXT+1
-    sta AN_CUR+1
-    inc AN_TMP
-    jmp @sub
-@emit:
-    lda AN_TMP
-    bne @nonzero
-    lda AN_LEADING
-    beq @skip_digit                 ; suppress leading zero
-    lda #$30                        ; screen code '0'
-    sta STATUS_ROW,y
-    lda #2
-    sta COLOR,y
-    iny
-    jmp @skip_digit
-@nonzero:
-    lda #$FF
-    sta AN_LEADING
-    lda AN_TMP
-    ora #$30                        ; screen code for digit (digits $30-$39 same as PETSCII)
-    sta STATUS_ROW,y
-    lda #2
-    sta COLOR,y
-    iny
-@skip_digit:
-    inx
-    cpx #4
-    bne @digit
-    ; Units digit — always emit (even if zero)
-    lda AN_CUR
-    ora #$30
-    sta STATUS_ROW,y
-    lda #2
-    sta COLOR,y
-    iny
-
-    ; --- 3. Write ": " separator ---
-    lda #$3A                        ; ':' screen code ($3A, ASCII range → same)
-    sta STATUS_ROW,y
-    lda #2
-    sta COLOR,y
-    iny
-    lda #$20                        ; space
-    sta STATUS_ROW,y
-    lda #2
-    sta COLOR,y
-    iny
-
-    ; --- 4. Copy ASM_ERR_MSG (screen codes, zero-terminated) ---
-    ; TMP walks the message; Y is the screen column.
-    ; Same trick as mpop_draw_item: save Y in MOD_TMP, use Y=0 to read (TMP),y,
-    ; restore Y. Advance TMP after each byte.
-    lda #<ASM_ERR_MSG
-    sta TMP
-    lda #>ASM_ERR_MSG
-    sta TMP+1
-@msg:
-    cpy #COLS                       ; guard against overflow past col 39
-    bcs @msg_done
-    sty MOD_TMP                     ; save screen column
+    ; --- 1. "ERR " ---
     ldy #0
-    lda (TMP),y                     ; read next message byte
-    tax                             ; stash char; tax sets Z flag correctly
-    ldy MOD_TMP                     ; restore screen column
-    txa                             ; restore A, Z flag now reflects char
-    beq @msg_done                   ; zero terminator
-    sta STATUS_ROW,y
-    lda #2
-    sta COLOR,y
-    iny
-    ; Advance TMP by 1
-    inc TMP
-    bne @msg
-    inc TMP+1
-    jmp @msg
+@prefix:
+    lda asm_err_prefix_txt,y
+    jsr status_red_char             ; Y += 1, X untouched
+    cpy #4
+    bne @prefix
+
+    ; --- 2. The line number, no leading zeros ---
+    ldx #0
+@num:
+    lda DEC_BUF,x
+    jsr status_red_char
+    inx
+    cpx DEC_LEN
+    bne @num
+
+    ; --- 3. ": " ---
+    lda #$3A                        ; ':' screen code
+    jsr status_red_char
+    lda #$20
+    jsr status_red_char
+
+    ; --- 4. ASM_ERR_MSG (screen codes, zero-terminated), cut at column 39 ---
+    ldx #0
+@msg:
+    cpy #COLS
+    bcs @msg_done
+    lda ASM_ERR_MSG,x
+    beq @msg_done
+    jsr status_red_char
+    inx
+    bne @msg                        ; (always)
 @msg_done:
 
-    ; --- 5. Clear remainder of status row ---
+    ; --- 5. Clear the rest of the status row ---
     lda #$20
 @clr:
     cpy #COLS
     bcs @clr_done
     sta STATUS_ROW,y
     iny
-    jmp @clr
+    bne @clr                        ; (always)
 @clr_done:
-
-    ; --- 6. Wait ~1.5 s (90 jiffies) then return ---
-    lda JIFFY_LO
-    clc
-    adc #90
-    sta IO_SCRATCH
-@wait:
-    lda JIFFY_LO
-    cmp IO_SCRATCH
-    bne @wait
-    rts
+    jmp status_wait                 ; --- 6. ~1.5 s, then return ---
 
 mpop_show_load_error:
-    ldy #0
-@wr:
-    lda mpop_load_err_text,y
-    beq @wait
-    sta STATUS_ROW,y
-    lda #2
-    sta COLOR,y
-    iny
-    jmp @wr
-@wait:
-    lda JIFFY_LO
-    clc
-    adc #90
-    sta IO_SCRATCH
-@spin2:
-    lda JIFFY_LO
-    cmp IO_SCRATCH
-    bne @spin2
-    rts
-
-mpop_err_text:
-    ; "MODULE ERROR      " screen codes
-    .byte $0D,$0F,$04,$15,$0C,$05,$20,$05,$12,$12,$0F,$12,$20,$20,$20,$20,$20,$20, 0
-
-mpop_load_err_text:
-    ; "MODULE NOT FOUND  " screen codes
-    .byte $0D,$0F,$04,$15,$0C,$05,$20,$0E,$0F,$14,$20,$06,$0F,$15,$0E,$04,$20,$20, 0
+    ldx #mpop_load_err_text - status_msgs
+    jmp show_msg_x
 
 ; ============================================================================
 ; mod_call_trampoline — JSR to address in LPTR.
@@ -1243,96 +1109,21 @@ mod_call_trampoline:
     jmp (LPTR)
 
 ; ============================================================================
-; mpop_row_ptr — set SCREEN_PTR to screen RAM start of row A.
-; Clobbers A, X. Does NOT touch MOD_TMP, MOD_ITEM_TMP, or stack.
-; ============================================================================
-
-mpop_row_ptr:
-    tax
-    lda #0
-    sta TMP
-    sta TMP+1
-    cpx #0
-    beq @base
-@mul:
-    lda TMP
-    clc
-    adc #COLS
-    sta TMP
-    bcc :+
-    inc TMP+1
-:   dex
-    bne @mul
-@base:
-    lda #<SCREEN
-    clc
-    adc TMP
-    sta SCREEN_PTR
-    lda #>SCREEN
-    adc TMP+1
-    sta SCREEN_PTR+1
-    rts
-
-; ============================================================================
-; mpop_color_ptr — set SCREEN_PTR to color RAM start of row A.
-; ============================================================================
-
-mpop_color_ptr:
-    tax
-    lda #0
-    sta TMP
-    sta TMP+1
-    cpx #0
-    beq @base
-@mul:
-    lda TMP
-    clc
-    adc #COLS
-    sta TMP
-    bcc :+
-    inc TMP+1
-:   dex
-    bne @mul
-@base:
-    lda #<COLOR
-    clc
-    adc TMP
-    sta SCREEN_PTR
-    lda #>COLOR
-    adc TMP+1
-    sta SCREEN_PTR+1
-    rts
-
-; ============================================================================
 ; mpop_color_chrome — paint row A with POP_CHROME_CLR
 ; mpop_color_white  — paint row A with POP_HILITE_CLR (white)
-; Both skip row 0 (status bar) as a safety guard.
+; Both skip row 0 (status bar) as a safety guard, then use the settings
+; popover's fills (pop_color_row / pop_color_row_white in editor.asm). The
+; picker's screen and color pointers are pop_row_ptr / pop_color_ptr too.
 ; ============================================================================
 
 mpop_color_chrome:
     cmp #0                          ; never touch status row
-    beq @done
-    jsr mpop_color_ptr
-    ldy #0
-    lda #POP_CHROME_CLR
-@loop:
-    sta (SCREEN_PTR),y
-    iny
-    cpy #COLS
-    bne @loop
-@done:
-    rts
+    beq mpop_color_done
+    jmp pop_color_row
 
 mpop_color_white:
     cmp #0
-    beq @done
-    jsr mpop_color_ptr
-    ldy #0
-    lda #POP_HILITE_CLR
-@loop:
-    sta (SCREEN_PTR),y
-    iny
-    cpy #COLS
-    bne @loop
-@done:
+    beq mpop_color_done
+    jmp pop_color_row_white
+mpop_color_done:
     rts

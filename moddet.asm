@@ -79,7 +79,7 @@ OVFLAG           = ZP_SCRATCH+5     ; output-overflow flag ($FF = won't fit)
 ; the TOP of work_buf with a descending copy, then detokenized forward
 ; with output written from MOD_BUF up.  emit_byte keeps the output
 ; strictly below SRC_PTR, so a collision can only mean the listing
-; doesn't fit the 24 KB buffer at all — reported as MOD_STATUS=$01.
+; doesn't fit the buffer at all — reported as MOD_STATUS=$01.
 ; This replaces the old 3.25 KB module-RAM staging buffer (which capped
 ; loadable BASIC programs at ~3 KB) and its copy-back pass.
 
@@ -114,7 +114,7 @@ detokenize:
     ; the loaded data); reloc = MOD_BUF_END - len.  Detokenized output is
     ; then written forward from MOD_BUF, kept strictly below SRC_PTR by
     ; emit_byte — output can only collide with input if the result
-    ; genuinely doesn't fit the 24 KB buffer.
+    ; genuinely doesn't fit the buffer.
     lda MOD_GAP_START_LO
     sec
     sbc MOD_BUF_LO
@@ -332,7 +332,7 @@ detokenize:
 
 @all_done:
     ; Output streamed in place — nothing to copy on success.  On overflow
-    ; (the listing wouldn't fit the 24 KB buffer) the buffer holds a
+    ; (the listing wouldn't fit the buffer) the buffer holds a
     ; truncated listing; nothing is lost — the input was a just-loaded
     ; file that is still on disk — and the caller reports the error.
     lda OVFLAG
@@ -585,7 +585,7 @@ kw_off:
 ; Bounds-checked: output must stay strictly BELOW SRC_PTR (the unread part
 ; of the relocated input).  Since the input is consumed as the output
 ; grows, a collision means the detokenized listing genuinely cannot fit
-; the 24 KB buffer.  The byte is dropped and OVFLAG is set.
+; the buffer.  The byte is dropped and OVFLAG is set.
 ; Clobbers: Y
 ; ============================================================================
 

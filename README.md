@@ -31,7 +31,7 @@ no modern PC, no special hardware required.
 
 ## Features
 
-- 🖊️ **Full-screen PETSCII editor** backed by gap-buffer storage (up to ~24 KB of source)
+- 🖊️ **Full-screen PETSCII editor** backed by gap-buffer storage (up to ~28 KB of source)
 - 🌈 **Syntax highlighting** for both BASIC 2.0 and 6502 assembly
 - ⚙️ **Built-in two-pass assembler** — turn your source into runnable machine language
 - 🔍 **Built-in disassembler** with full illegal-opcode support; runs automatically when you open an ML file
@@ -142,7 +142,7 @@ TARGET=c128 bash make_petproject.sh
 ```
 
 The C128 build is native mode, 40 columns, with a 32 K editing buffer in RAM
-bank 1 (the C64 build has 24 K); the script runner is not part of it,
+bank 1 (the C64 build has about 28 K); the script runner is not part of it,
 everything else is. See `docs/c128-port-notes.md` for the memory map and
 status.
 

@@ -331,10 +331,29 @@ editor_ready:
 ; ============================================================================
 
 main_loop:
+    ; An insert that found no room (do_insert) says so here, once the key
+    ; that caused it has been dealt with.
+    lda BUF_FULL
+    beq :+
+    jsr show_buf_full
+:
     jsr GETIN
     bne @has_key
     jmp @no_key
 @has_key:
+    ; Cursor up / down and page up / down keep aiming for the column the
+    ; run of them started in (goal_col); any other key ends the run.
+    cmp #KEY_CRSR_DN
+    beq :+
+    cmp #KEY_CRSR_UP
+    beq :+
+    cmp #KEY_F2
+    beq :+
+    cmp #KEY_F4
+    beq :+
+    ldx #0
+    stx GOAL_SET
+:
     ; ---- CTRL+I (TAB) — keyword completion --------------------------------
     ; Must be checked BEFORE clearing COMPL_ACTIVE so the cycling state
     ; survives to the next press.  Every other key goes through @not_tab,
@@ -2263,12 +2282,29 @@ line_start_of_cursor:
     rts
 
 ; ============================================================================
-; cursor_down — move cursor to the same column on the next line.
+; goal_col — COL_SAVE = the column a move up or down aims for: the column
+; the cursor was in when the run of such moves began, so that passing
+; through a shorter line does not pull the cursor to the left for good.
+; main_loop ends the run (GOAL_SET = 0) on any other key.
+; Trashes A, TXT_PTR, TMP. Preserves X, Y.
+; ============================================================================
+goal_col:
+    bit GOAL_SET
+    bmi :+
+    jsr get_col
+    sta GOAL_COL
+    lda #$FF
+    sta GOAL_SET
+:   lda GOAL_COL
+    sta COL_SAVE
+    rts
+
+; ============================================================================
+; cursor_down — move cursor to the goal column (goal_col) on the next line.
 ; ============================================================================
 cursor_down:
     ldx #0                         ; X = 1 once the cursor is on the next line
-    jsr get_col
-    sta COL_SAVE
+    jsr goal_col
 @skip_rest:                        ; walk forward to CR or EOD
     lda GAP_END
     cmp #<work_buf_end
@@ -2306,14 +2342,13 @@ cursor_down:
     rts
 
 ; ============================================================================
-; cursor_up — move cursor to the same column on the previous line.
+; cursor_up — move cursor to the goal column (goal_col) on the previous line.
 ; C=1 if it is now on that line; C=0 if there was none (the cursor went to
 ; the start of the first line instead).
 ; ============================================================================
 cursor_up:
     ldx #0                         ; X = 1 once the cursor is on the previous line
-    jsr get_col
-    sta COL_SAVE
+    jsr goal_col
 @find_cur_start:                   ; walk left to start of current line
     lda GAP_START                  ; at BOF? cursor is on line 0, can't go up
     cmp #<work_buf
@@ -2730,8 +2765,24 @@ do_insert:
 @done:
     rts
 @full:
+    lda #$FF
+    sta BUF_FULL                   ; main_loop reports it
     pla
     rts
+
+; ============================================================================
+; show_buf_full — "BUFFER FULL" on the status row for 1.5 s. Keys typed
+; meanwhile are dropped: with a key held down they would each be refused
+; and reported in turn.
+; ============================================================================
+show_buf_full:
+    lda #0
+    sta BUF_FULL
+    ldx #buf_full_text - status_msgs
+    jsr show_msg_x
+:   jsr GETIN
+    bne :-
+    jmp render_status
 
 ; ============================================================================
 ; insert_return — insert a CR at the cursor, with BASIC auto-line-numbering.
@@ -3640,6 +3691,13 @@ LOAD_AS_SOURCE:  .res 1             ; F6 load: 1 = force SEQ source (",S,R", no
 IO_END_LO:       .res 1
 IO_END_HI:       .res 1
 IO_SCRATCH:      .res 1
+DRIVE_MSG:       .res COLS + 1      ; the drive's last status line, as screen
+                                    ; codes, zero-terminated (drive_error)
+STATUS_SAVE:     .res 2 * COLS      ; the status row and its colors, while
+                                    ; "LOADING <module>" is on it
+BUF_FULL:        .res 1             ; $FF = an insert found the buffer full
+GOAL_COL:        .res 1             ; column a run of up/down moves aims for
+GOAL_SET:        .res 1             ; $FF = GOAL_COL is valid (see goal_col)
 IO_NAME_BUF:     .res 24            ; "@0:"+name(16)+",S,W" worst case = 23
 IO_NAME_BUF_LEN: .res 1
 IS_BASIC:        .res 1   ; $FF = BASIC program, $00 = plain text

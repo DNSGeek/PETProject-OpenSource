@@ -274,8 +274,18 @@ load_body:
     bne @not_basic
     lda work_buf+1
     cmp #$08
-    bne @not_basic
+    beq @basic
+    ; Another address ending in $01: a BASIC program saved on a machine
+    ; whose BASIC starts elsewhere ($1C01 on a C128, $1001 on a VIC-20 or
+    ; a Plus/4, $0401 on a PET), if its first line is laid out like one.
+    ; MODDET follows the lines, not the link addresses, so all it needs is
+    ; the header it knows; the file on disk is not touched.
+    jsr load_is_basic_elsewhere
+    bcc @not_basic
+    lda #$08
+    sta work_buf+1
 
+@basic:
     ; It's a BASIC PRG. Set flag and run MODDET to detokenize into plain text.
     lda #$FF
     sta IS_BASIC
@@ -453,7 +463,7 @@ do_save_file:
     ; before calling the file saved.
     jsr drive_error
     bcc :+
-    jsr show_io_error
+    jsr show_drive_msg
     jmp @done                       ; IS_DIRTY stays set
 :
     lda #0
@@ -1022,7 +1032,11 @@ prompt_draw_name:
     rts
 
 ; ============================================================================
-; show_io_error — "I/O ERROR" on status row ~1.5 s.
+; show_io_error — what the drive says went wrong, on the status row ~1.5 s:
+;                 its status line if that is an error ("62,FILE NOT
+;                 FOUND,00,00"), else "I/O ERROR" (no drive, or one that
+;                 reports nothing wrong). Call it with the file closed.
+; show_drive_msg — the status line drive_error has just read, same display.
 ; show_too_big  — "FILE TOO LARGE", same display.
 ; show_msg_x    — any message of status_msgs, X = its offset in the table.
 ; status_red_char — A = screen code to STATUS_ROW column Y, in red; Y += 1.
@@ -1034,7 +1048,24 @@ show_too_big:
     ldx #too_big_text - status_msgs
     bne show_msg_x                  ; (always)
 show_io_error:
+    jsr drive_error                 ; C=1: DRIVE_MSG is an error message
+    bcs show_drive_msg
     ldx #io_error_text - status_msgs
+    bcc show_msg_x                  ; (always)
+show_drive_msg:
+    ldy #0
+@wr:
+    lda DRIVE_MSG,y
+    beq @pad
+    jsr status_red_char
+    bne @wr                         ; (always: Y is never 0 after it)
+@pad:
+    lda #SCR_SPACE                  ; the message has the row to itself
+:   cpy #COLS
+    bcs status_wait
+    sta STATUS_ROW,y
+    iny
+    bne :-                          ; (always)
 show_msg_x:
     ldy #0
 @wr:
@@ -1077,6 +1108,10 @@ mpop_err_text:
 mpop_load_err_text:
     ; "MODULE NOT FOUND  " screen codes
     .byte $0D,$0F,$04,$15,$0C,$05,$20,$0E,$0F,$14,$20,$06,$0F,$15,$0E,$04,$20,$20, 0
+buf_full_text:
+    ; "BUFFER FULL" padded like too_big_text
+    .byte $02,$15,$06,$06,$05,$12,$20,$06,$15,$0C,$0C
+    .byte $20,$20,$20,$20,$20,$20,$20,$20,$20,$20,$20, 0
 status_msgs_end:
 .assert status_msgs_end - status_msgs < 256, error, "status_msgs has outgrown an 8-bit index"
 
@@ -1128,18 +1163,67 @@ load_is_binary:
     rts
 
 ; ============================================================================
-; drive_error — read the drive's error channel after a write.
+; load_is_basic_elsewhere — C=1 if the bytes just loaded to work_buf..BUF_PTR
+; are a BASIC program with a load address other than $0801.
+;
+; The caller has checked that the address ends in $01, as every Commodore
+; BASIC start does. Here the first line must be laid out like a BASIC line:
+; its link (bytes 2-3) points 5 to 255 bytes past the load address, that is,
+; to the next line, and the byte just before that place is the $00 that
+; ends a line, inside the file. Machine code does not look like that.
+; Clobbers A, X, Y, IO_SCRATCH.
+; ============================================================================
+
+load_is_basic_elsewhere:
+    lda work_buf+2
+    sec
+    sbc work_buf+0
+    tax                             ; X = length of the first line
+    lda work_buf+3
+    sbc work_buf+1
+    bne @no                         ; 256 or more, or the link points back
+    cpx #5
+    bcc @no                         ; shorter than an empty line
+    ; The line's last byte is at file offset X + 1: is that in the file?
+    lda BUF_PTR
+    sec
+    sbc #<work_buf
+    tay                             ; Y = file length, if under 256
+    lda BUF_PTR+1
+    sbc #>work_buf
+    bne :+                          ; 256 bytes or more: it is
+    stx IO_SCRATCH
+    tya
+    sbc #1                          ; (C=1) length - 2...
+    bcc @no
+    sbc #1
+    bcc @no
+    cmp IO_SCRATCH                  ; ...must be at least X
+    bcc @no
+:   lda work_buf+1,x
+    bne @no
+    sec
+    rts
+@no:
+    clc
+    rts
+
+; ============================================================================
+; drive_error — read the drive's error channel into DRIVE_MSG.
 ; Returns C=1 if the status code is 20 or above (an error), C=0 for 00-19.
-; A drive that can't be asked counts as OK: the write path already checked
-; ST for that. Clobbers A, X, Y, IO_SCRATCH.
+; DRIVE_MSG then holds the whole line as the drive sent it, for example
+; "62,FILE NOT FOUND,00,00", as screen codes with a zero after them.
+; A drive that can't be asked counts as OK, with DRIVE_MSG empty: the
+; callers have already checked ST for that. Reading the channel clears it
+; in the drive, so this is the one place the text can be had.
+; Clobbers A, X, Y, IO_SCRATCH.
 ; ============================================================================
 
 DS_LA = 15                      ; logical file for the error channel
 
 drive_error:
-    lda #'0'
-    sta IO_SCRATCH
     lda #0
+    sta IO_SCRATCH              ; characters stored so far
     jsr SETNAM                  ; no name: just open the channel
     lda #DS_LA
     ldx SETTING_DRIVE
@@ -1150,14 +1234,27 @@ drive_error:
     ldx #DS_LA
     jsr CHKIN
     bcs @close
-    jsr CHRIN                   ; tens digit of the status code
-    sta IO_SCRATCH
+@read:
+    jsr CHRIN
+    cmp #PET_CR
+    beq @close                  ; the line ends with a CR
+    jsr petscii_to_screen
+    ldx IO_SCRATCH
+    sta DRIVE_MSG,x
+    inc IO_SCRATCH
+    cpx #COLS - 1
+    bcs @close                  ; a full row: that will do
+    jsr READST
+    beq @read                   ; (EOF or an error ends it as well)
 @close:
+    ldx IO_SCRATCH
+    lda #0
+    sta DRIVE_MSG,x
     jsr CLRCHN
     lda #DS_LA
     jsr CLOSE
-    lda IO_SCRATCH
-    cmp #'2'                    ; C=1 for codes 20-99
+    lda DRIVE_MSG               ; the tens digit, or 0 if nothing was read
+    cmp #$32                    ; C=1 for codes 20-99 ("2" as a screen code)
     rts
 
 ; ============================================================================

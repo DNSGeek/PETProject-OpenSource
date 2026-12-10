@@ -124,6 +124,7 @@ def run_module(
     for a in range(0xE000, 0x10000):
         mem[a] = 0x60
     mem[GETIN : GETIN + 3] = [0xA9, 0x00, 0x60]
+    mem[0xDC01] = 0xFF  # keyboard matrix: no key down (MODASM reads STOP)
 
     m.sp = 0xFF
     m.stPush((RETURN_TO - 1) >> 8)
@@ -754,8 +755,61 @@ def test_disassemble_truncates_at_line():
     print("ok: dis: unaligned buffer ends used to the last whole line")
 
 
+def end_script(home, col, row, keys):
+    """Run MODSCRH's end-of-script handler (its IMAIN entry at $C00A) with
+    the screen's top left cell and the cursor as given, until it re-enters
+    the IDE at $080D. Returns (what it printed, keys left unread). The REU
+    fetch that restores the IDE is a plain memory write here."""
+    prg = (BUILD / "modscrh.prg").read_bytes()
+    load = prg[0] | (prg[1] << 8)
+    assert load == 0xC000
+    m = MPU()
+    mem = m.memory
+    mem[load : load + len(prg) - 2] = list(prg[2:])
+    for a in range(0xE000, 0x10000):
+        mem[a] = 0x60  # every Kernal entry is an RTS
+    mem[0x0400], mem[0xD3], mem[0xD6] = home, col, row
+    out, keys = bytearray(), list(keys)
+    m.sp, m.pc = 0xFF, 0xC00A
+    for _ in range(200_000):
+        if m.pc == 0x080D:
+            return bytes(out), keys
+        if m.pc == CHROUT:
+            out.append(m.a)
+        elif m.pc == GETIN:
+            assert keys, "the handler is waiting for a key that never comes"
+            m.a = keys.pop(0)
+            m.p &= ~(m.ZERO | m.NEGATIVE)
+            m.p |= (m.ZERO if m.a == 0 else 0) | (m.a & m.NEGATIVE)
+            ret = m.stPop() | (m.stPop() << 8)
+            m.pc = ret + 1
+            continue
+        m.step()
+    raise AssertionError(f"modscrh: runaway at ${m.pc:04x}")
+
+
+def test_script_end_holds_output():
+    blank, letter = 0x20, 0x08
+    # nothing printed: READY. alone (cursor on row 2), or an error (row 0)
+    for row in (2, 0):
+        out, keys = end_script(blank, 0, row, [0x41])
+        assert out == b"" and keys == [0x41], (row, out, keys)
+    print("ok: a script that printed nothing returns to the IDE at once")
+    # output on screen: a key typed during the run is dropped, the next one
+    # pressed ends the wait
+    out, keys = end_script(letter, 0, 5, [0x41, 0, 0, 0, 0x20, 0x42])
+    check(
+        out == b"PRESS ANY KEY" and keys == [0x42],
+        "a script that printed something waits for a key before the IDE returns",
+    )
+    out, keys = end_script(blank, 0, 3, [0, 0x20])  # a blank line, then READY.
+    assert out == b"PRESS ANY KEY" and keys == []
+    out, keys = end_script(letter, 7, 1, [0, 0x20])  # stopped in mid-line
+    check(out == b"\rPRESS ANY KEY", "in mid-line the message starts a new line")
+
+
 def main():
-    for name in ("modtok", "moddet", "modren", "modsfr", "modsct", "moddis"):
+    for name in ("modtok", "moddet", "modren", "modsfr", "modsct", "moddis", "modscrh"):
         if not (BUILD / f"{name}.prg").exists():
             sys.exit(f"build/{name}.prg not found — run: bash make_petproject.sh")
     test_tokenize_round_trip()
@@ -774,6 +828,7 @@ def main():
     test_search_replace()
     test_disassemble_short_tail()
     test_disassemble_truncates_at_line()
+    test_script_end_holds_output()
     print("\nall module tests passed")
 
 

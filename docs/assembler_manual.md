@@ -44,8 +44,10 @@ PETProject's assembler supports the complete standard 6502 instruction set. It i
 1. Type your assembly source into the PETProject editor as normal text.
 2. Press **F8** to open the module picker, then select **Assemble**.
 3. The status bar will prompt you for an output filename. Type a name (up to 16 characters) and press **RETURN**. Press **RUN/STOP** to cancel.
-4. The assembler runs. On success, the output `.PRG` file is written to disk and the status bar shows `OK`.
+4. The assembler runs. On success, the output `.PRG` file is written to disk and the status bar shows `ASSEMBLED` with the first and last address of the program, for example `ASSEMBLED $0801-$0812`.
 5. On error, the status bar shows a red error message and the line number where the problem was found.
+
+Press **RUN/STOP** while the assembler runs to stop it; the status bar shows `STOPPED`. This works until the output file is being written. From then on the assembly runs to its end, so that a half-written file never replaces your last good one.
 
 The output file is a standard Commodore PRG file with a 2-byte load address header. By default the load address is **$0801** (the start of BASIC RAM), which you can change with `.org` (see [Directives](#8-directives)).
 
@@ -160,11 +162,33 @@ fill:   LDY #39
   (`@loop1` and `@loop12` are the same label).
 - Each local label takes one entry in the symbol table, like a global one.
 
+### Equates (`name = value`)
+
+An **equate** gives a name to a value that is not a place in your program: a hardware register, a zero-page pointer, a colour, a count. Write the name, an equals sign, and the value:
+
+```
+border  = $D020
+white   = 1
+ptr     = $FB
+next    = border+1      ; $D021
+
+        LDA #white
+        STA border
+        STA (ptr),Y
+```
+
+- The name follows the [label rules](#label-rules), and a name can be defined only once, whether as a label or as an equate.
+- The value is any [expression](#7-expressions). Every label in it must already be defined: `size = end+1` is a `SYMBOL ERROR` if `end` appears further down.
+- **Define an equate before you use it.** One that is used first and defined later still works for a 16-bit address, but a zero-page value (`$00`-`$FF`) gives `PHASE ERROR`, for the same reason as a zero-page label.
+- Spaces around the `=` are optional, and a comment may follow the value.
+- An equate does not start a new scope for [local labels](#local-labels-name).
+- Each equate takes one entry in the symbol table.
+
 ---
 
 ## 6. Numbers and Values
 
-The assembler understands two number formats.
+The assembler understands hexadecimal and decimal numbers, and character literals.
 
 ### Hexadecimal (Base 16)
 
@@ -186,6 +210,28 @@ Write plain digits with no prefix. Useful for counts, loop indices, and small co
         LDX #10         ; load 10 into X
         CPY #100        ; compare Y to 100
 ```
+
+### Character Literals
+
+Write a character between apostrophes to get its PETSCII code. The closing apostrophe may be left out.
+
+```
+        LDA #'A'        ; same as LDA #$41
+        CMP #' '        ; a space, $20
+        .byte 'O','K'
+```
+
+### Negative Values
+
+A minus sign in front of a value negates it. Where one byte is needed, `-128` to `-1` are accepted and stored in two's complement; where two bytes are needed, the full 16-bit result is used.
+
+```
+        LDA #-1         ; same as LDA #$FF
+        .byte -2, 5-10  ; $FE, $FB
+        .word -2        ; $FFFE
+```
+
+A byte value that is out of range without a minus sign in it is still a `VALUE ERROR`: `LDA #$FFFF` is not accepted as `LDA #$FF`.
 
 ### How Size Is Determined
 
@@ -210,6 +256,19 @@ Use a label name directly as a value. Its address is substituted automatically.
 ```
         JMP main        ; jump to address of 'main'
 ```
+
+### The Current Address (`*`)
+
+A `*` used as a value is the address of the statement it is in. In a `.byte` or `.word` list it is the address of the item it is in.
+
+```
+here    = *             ; the address of whatever comes next
+wait:   JMP *           ; an endless loop: jump to this instruction
+        BNE *+4         ; skip the two bytes after this branch
+        *= *+16         ; leave a gap of 16 bytes
+```
+
+At the start of a statement, `*=` sets the address instead (see [`.org`](#org--set-the-program-counter)).
 
 ### Offset Arithmetic
 
@@ -400,13 +459,13 @@ The instruction acts on a fixed, built-in target. No operand is written.
 
 ### Accumulator
 
-The instruction operates on the accumulator register. Write `A` as the operand.
+The instruction operates on the accumulator register. Write `A` as the operand, or leave the operand out.
 
 ```
         ASL A           ; shift accumulator left
         LSR A           ; shift accumulator right
         ROL A           ; rotate accumulator left
-        ROR A           ; rotate accumulator right
+        ROR             ; rotate accumulator right (same as ROR A)
 ```
 
 ### Immediate (`#`)
@@ -635,41 +694,42 @@ All branches use REL mode. Write a label as the target.
 
 When an error occurs, assembly stops at the first error found. The status bar shows a red message and the line number. Fix the problem and reassemble.
 
-| Message            | Meaning                                                                                                                                                                                         |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SYNTAX ERROR`     | The line couldn't be parsed — check for typos, missing colons, bad `*=` syntax, or leftover text after a statement.                                                                             |
-| `VALUE ERROR`      | A number or expression couldn't be evaluated (invalid hex digits, an empty expression), or is too big for where it goes: `LDA #300`, `.byte 256`, `$12345`, `70000`.                            |
-| `SYMBOL ERROR`     | A label was defined more than once, or the symbol table is full (see [Limits](#12-limits-and-constraints)).                                                                                     |
-| `BAD MNEMONIC`     | The 3-letter instruction name couldn't be read — check your spelling and spacing (`STA1` is not `STA`).                                                                                         |
-| `UNKNWN OP`        | The mnemonic is not a known 6502 instruction.                                                                                                                                                   |
-| `BAD OPERAND`      | The operand syntax is wrong — mismatched parentheses, missing `X`/`Y`, etc.                                                                                                                     |
-| `BAD ADDR MODE`    | The instruction doesn't support the addressing mode you used.                                                                                                                                   |
-| `BRANCH RANGE`     | A branch target is more than −128/+127 bytes away (see [Relative](#relative-branch-instructions)).                                                                                              |
-| `ORG BACKWARDS`    | A `.org` / `*=` after emitted code or data moves to a lower address than the current one (see [`.org`](#org--set-the-program-counter)).                                                         |
-| `PHASE ERROR`      | The two passes disagreed about an instruction's size, so labels would point to the wrong place — typically a forward reference to a zero-page label. Define zero-page labels before using them. |
-| `I/O ERROR`        | A disk problem — the output file couldn't be written (disk full, write-protected), or an included file is missing or unreadable.                                                                |
-| `INCLUDE TOO DEEP` | `.include` files are nested more than 7 levels deep.                                                                                                                                            |
-| `LINE TOO LONG`    | A line in an included file is longer than 80 characters.                                                                                                                                        |
+| Message            | Meaning                                                                                                                                                                                                             |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SYNTAX ERROR`     | The line couldn't be parsed — check for typos, missing colons, bad `*=` syntax, or leftover text after a statement.                                                                                                 |
+| `VALUE ERROR`      | A number or expression couldn't be evaluated (invalid hex digits, an empty expression), or is too big for where it goes: `LDA #300`, `.byte 256`, `$12345`, `70000`.                                                |
+| `SYMBOL ERROR`     | A label or equate was defined more than once, an equate's value uses a label that is not defined yet, or the symbol table is full (see [Limits](#12-limits-and-constraints)).                                       |
+| `BAD MNEMONIC`     | The 3-letter instruction name couldn't be read — check your spelling and spacing (`STA1` is not `STA`).                                                                                                             |
+| `UNKNWN OP`        | The mnemonic is not a known 6502 instruction.                                                                                                                                                                       |
+| `BAD OPERAND`      | The operand syntax is wrong — mismatched parentheses, missing `X`/`Y`, etc.                                                                                                                                         |
+| `BAD ADDR MODE`    | The instruction doesn't support the addressing mode you used.                                                                                                                                                       |
+| `BRANCH RANGE`     | A branch target is more than −128/+127 bytes away (see [Relative](#relative-branch-instructions)).                                                                                                                  |
+| `ORG BACKWARDS`    | A `.org` / `*=` after emitted code or data moves to a lower address than the current one (see [`.org`](#org--set-the-program-counter)).                                                                             |
+| `PHASE ERROR`      | The two passes disagreed about an instruction's size, so labels would point to the wrong place — typically a zero-page label or equate that is used before it is defined. Define zero-page names before using them. |
+| `I/O ERROR`        | A disk problem — the output file couldn't be written (disk full, write-protected), or an included file is missing or unreadable.                                                                                    |
+| `INCLUDE TOO DEEP` | `.include` files are nested more than 7 levels deep.                                                                                                                                                                |
+| `LINE TOO LONG`    | A line in an included file is longer than 80 characters.                                                                                                                                                            |
+| `STOPPED`          | You pressed RUN/STOP while the assembler was running. Nothing was written.                                                                                                                                          |
 
 ---
 
 ## 12. Limits and Constraints
 
-| Item                      | Limit                                                               |
-| ------------------------- | ------------------------------------------------------------------- |
-| Label name length         | 8 characters (extra characters are silently ignored)                |
-| Local label name length   | `@` plus 5 characters (extra characters are silently ignored)       |
-| Total labels              | 400 (global and local together)                                     |
-| Output filename length    | 16 characters                                                       |
-| `.include` filename       | 16 characters (including any DOS type suffix)                       |
-| `.include` nesting depth  | 7 levels                                                            |
-| Line length in includes   | 80 characters                                                       |
-| Branch range              | ±127 bytes from the instruction after the branch                    |
-| String content in `.text` | No escape sequences; no embedded double quotes                      |
-| Expression arithmetic     | A value plus/minus numeric offsets only (no label as an offset)     |
-| Expression nesting        | `<` / `>` apply to the whole expression; one `( )` level after them |
-| Integer size              | 16-bit unsigned values (`$0000`–`$FFFF`)                            |
-| Source encoding           | PETSCII (the C64's native character set)                            |
+| Item                      | Limit                                                                     |
+| ------------------------- | ------------------------------------------------------------------------- |
+| Label name length         | 8 characters (extra characters are silently ignored)                      |
+| Local label name length   | `@` plus 5 characters (extra characters are silently ignored)             |
+| Total labels              | 400 (global labels, local labels and equates together)                    |
+| Output filename length    | 16 characters                                                             |
+| `.include` filename       | 16 characters (including any DOS type suffix)                             |
+| `.include` nesting depth  | 7 levels                                                                  |
+| Line length in includes   | 80 characters                                                             |
+| Branch range              | ±127 bytes from the instruction after the branch                          |
+| String content in `.text` | No escape sequences; no embedded double quotes                            |
+| Expression arithmetic     | A value plus/minus numeric offsets only (no label as an offset)           |
+| Expression nesting        | `<` / `>` apply to the whole expression; one `( )` level after them       |
+| Integer size              | 16-bit values (`$0000`–`$FFFF`); a negative value is its two's complement |
+| Source encoding           | PETSCII (the C64's native character set)                                  |
 
 ---
 

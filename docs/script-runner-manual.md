@@ -30,6 +30,10 @@ stashes the IDE into the REU, deploys the tokenized program to `$0801`, patches
 BASIC's vectors, and runs it. When the program ends (or errors), the IDE is
 restored from the REU and you are returned to the editor.
 
+If the script put anything on the screen (`PRINT`, `DIR`, `STATUS`, an
+`ASSEMBLE` error), it stays there with `PRESS ANY KEY` under it until you
+press a key. A script that printed nothing goes straight back to the editor.
+
 The screen will flicker as the IDE is swapped out, your program runs, and the
 IDE is swapped back in. For a fast script this can be nearly instantaneous.
 
@@ -273,8 +277,8 @@ Notes and caveats:
 - Maximum source size after includes: `$0801`–`$9FFF` (just under 38 KB).
 - On assembly failure, the script prints `?ASSEMBLE ERROR IN LINE n` (the
   **source** line number) and raises an error. With `ONERR` set, your handler
-  runs immediately; without it, the message is held on screen for two seconds
-  before the IDE returns (so the repaint doesn't eat it).
+  runs immediately; without it, the script ends and the message stays on
+  screen until you press a key.
 - `ASSEMBLE`'s `INCLUDE` directives inside the source are handled by MODASM
   itself, depth-limited, same as an interactive assemble.
 

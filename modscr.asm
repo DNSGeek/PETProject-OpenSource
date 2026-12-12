@@ -83,6 +83,8 @@ KERNAL_CLRSCR = $E544 ; clear screen + home cursor (CLR/HOME routine)
 TXTTAB     = $2B      ; start of BASIC program (lo/hi)
 VARTAB     = $2D      ; start of variables = end of program (lo/hi)
 MEMSIZ     = $37      ; top of BASIC RAM (lo/hi) — CLR copies this to FRETOP
+BASIC_CHANNL    = $13 ; current I/O channel for PRINT/INPUT prompts (0 = none)
+BASIC_LASTPT_HI = $18 ; hi byte of last string temp pointer, always 0
 
 ; ---- IDE snapshot bounds ----
 IDE_START  = $0801
@@ -202,6 +204,19 @@ execute:
     sta MEMSIZ
     lda #$A0
     sta MEMSIZ+1
+
+    ; BASIC's cold start zeroes CHANNL ($13) and LASTPT+1 ($18) and never
+    ; writes them again, relying on them staying 0. Both sit inside the
+    ; editor's zero-page block ($02-$1B), so the IDE leaves junk there.
+    ; A nonzero LASTPT+1 makes FRETMS ($B6DB) refuse to pop every string
+    ; temporary, so the 3-slot temp descriptor stack fills after three
+    ; strings (string literals and PRINTed numbers alike) and the fourth
+    ; raises ?FORMULA TOO COMPLEX, silently ending the script. A nonzero
+    ; CHANNL makes PRINT and INPUT act as if a CMD channel were open.
+    ; Put both back the way cold start left them.
+    lda #$00
+    sta BASIC_CHANNL
+    sta BASIC_LASTPT_HI
 
     ; Restore BASIC ROM and hand off.
     ;

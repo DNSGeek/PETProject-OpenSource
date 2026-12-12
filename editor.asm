@@ -69,6 +69,7 @@ CONTENT_TOP  = SCREEN + COLS       ; row 1, where the document starts
 
 VIC_BORDER   = $D020
 VIC_BG       = $D021
+KERNAL_TEXT_COLOR = $0286           ; Kernal current text color (C64; C128 uses $F1)
 
 ; ============================================================================
 ; PETSCII / key constants
@@ -1074,6 +1075,14 @@ apply_colors:
     ; We write all 1000 bytes; the status row gets overwritten but
     ; render_status repaints it white afterward.
     lda SETTING_FG
+.ifndef TARGET_C128
+    ; Also make it the Kernal's current text color. The editor paints color
+    ; RAM itself, but a script's PRINT output (and the CLR/HOME that MODSCR
+    ; does before the run) uses $0286, which otherwise keeps whatever the
+    ; KERNAL booted with. A custom KERNAL that boots black-on-white would
+    ; then print black text on the editor's black background.
+    sta KERNAL_TEXT_COLOR
+.endif
     ldx #0
 @color_loop:
     sta COLOR+$000,x
